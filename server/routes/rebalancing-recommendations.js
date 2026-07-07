@@ -440,6 +440,18 @@ async function getFundamentals(symbol) {
     const revenueGrowth = m.revenueGrowthTTMYoy ?? null;
     const dividendYield = m.currentDividendYieldTTM ?? null;
 
+    // Extended valuation & quality metrics
+    const ps        = m.psTTM ?? m.psAnnual ?? null;
+    const pfcf      = m.pfcfAnnual ?? m.pfcfTTM ?? null;
+    const evEbitda  = m.evEbitda ?? null;
+    const debtEquity = m.totalDebt_totalEquityAnnual ?? m['totalDebt/totalEquityAnnual'] ?? null;
+    const roe       = m.roeTTM ?? m.roeRfy ?? null;
+    const roa       = m.roaRfy ?? m.roaTTM ?? null;
+    const grossMargin = m.grossMarginTTM ?? null;
+    const netMargin = m.netProfitMarginTTM ?? null;
+    // PEG: P/E divided by EPS growth rate (annualized). Standard formula: P/E / (growth * 100)
+    const peg = (pe && epsGrowth && epsGrowth > 0) ? pe / (epsGrowth * 100) : null;
+
     const rec = recsRes.data?.[0];
     const { strongBuy = 0, buy = 0, hold = 0, sell = 0, strongSell = 0 } = rec ?? {};
     const total = strongBuy + buy + hold + sell + strongSell;
@@ -453,7 +465,11 @@ async function getFundamentals(symbol) {
       : recommendationMean <= 4.5 ? 'sell' : 'strong_sell';
     const analystCounts = rec ? { strongBuy, buy, hold, sell, strongSell, total } : null;
 
-    const data = { pe, eps, epsGrowth, revenueGrowth, dividendYield, recommendationMean, recommendationKey, analystCounts };
+    const data = {
+      pe, eps, epsGrowth, revenueGrowth, dividendYield,
+      ps, pfcf, evEbitda, debtEquity, roe, roa, grossMargin, netMargin, peg,
+      recommendationMean, recommendationKey, analystCounts
+    };
     fundamentalsCache[bare] = { data, fetchedAt: now };
     saveDividendCache();
     console.log(`📋 Fundamentals: ${bare} P/E=${pe?.toFixed(1)}, rec=${recommendationKey}`);
@@ -874,7 +890,15 @@ async function analyzeAssetTiming(symbol, adjustment, currentInvestment) {
           return Math.min(parseFloat(((weekHigh52 - currentPrice) / denom).toFixed(2)), 10);
         })(),
       },
-      reasons
+      reasons,
+      sparkline: (() => {
+        const pts = sortedData.slice(0, 60).reverse();
+        return {
+          prices: pts.map(d => isCanadian ? d.close : parseFloat((d.close * exchangeRate).toFixed(4))),
+          startDate: pts[0]?.date ?? null,
+          endDate:   pts[pts.length - 1]?.date ?? null,
+        };
+      })(),
     };
 
   } catch (error) {
@@ -1284,6 +1308,33 @@ function calculateBuySellScore(analysis) {
     sellScore: computeScore(sell),
   };
 }
+
+// ── Batch Fundamentals Endpoint ───────────────────────────────────────────────
+// Returns extended valuation metrics for a list of symbols from cache first,
+// fetching from Finnhub only for symbols not yet cached.
+// POST /api/rebalancing-recommendations/fundamentals/batch
+// Body: { symbols: ['AAPL','TSLA',...] }
+router.post('/fundamentals/batch', async (req, res) => {
+  try {
+    const symbols = (req.body?.symbols || []).filter(Boolean);
+    if (symbols.length === 0) {
+      return res.json({ success: true, fundamentals: {} });
+    }
+    const result = {};
+    // Process sequentially to respect Finnhub rate limits
+    for (const symbol of symbols) {
+      try {
+        const f = await getFundamentals(symbol);
+        if (f) result[symbol] = f;
+      } catch (e) {
+        // Silently skip symbols that fail
+      }
+    }
+    res.json({ success: true, fundamentals: result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
 
 module.exports = router;
 module.exports.analyzeAssetTiming = analyzeAssetTiming;
