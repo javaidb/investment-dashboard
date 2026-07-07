@@ -28,6 +28,7 @@ const fibonacciRoutes = require('./routes/fibonacci');
 const earningsRoutes = require('./routes/earnings');
 const marketRoutes = require('./routes/market');
 const analystRoutes = require('./routes/analyst');
+const researchRoutes = require('./routes/research');
 
 // Import cache for startup initialization
 const holdingsCache = require('./cache');
@@ -111,6 +112,7 @@ app.use('/api/fibonacci', fibonacciRoutes);
 app.use('/api/earnings', earningsRoutes);
 app.use('/api/market', marketRoutes);
 app.use('/api/analyst', analystRoutes);
+app.use('/api/research', researchRoutes);
 
 // Watchlist endpoint - expose all tracked symbols (active, inactive, custom)
 app.get('/api/watchlist', (req, res) => {
