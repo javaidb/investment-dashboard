@@ -20,6 +20,7 @@ import IconTest from './components/IconTest';
 import Tax from './pages/Tax';
 import Fib from './pages/Fib';
 import Timing from './pages/Timing';
+import Research from './pages/Research';
 
 function App() {
   return (
@@ -44,6 +45,7 @@ function App() {
             <Route path="/tax" element={<Tax />} />
             <Route path="/fib" element={<Fib />} />
             <Route path="/timing" element={<Timing />} />
+            <Route path="/research" element={<Research />} />
             <Route path="*" element={<NotFound />} />
           </Routes>
         </Layout>
