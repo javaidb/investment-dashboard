@@ -917,4 +917,109 @@ router.delete('/clear-all', (req, res) => {
   }
 });
 
+// ── Portfolio Risk Metrics: Sharpe / Sortino / Calmar / Beta ─────────────────
+// Computes portfolio-level risk-adjusted return metrics from combined daily P&L.
+// Uses a 5% annual risk-free rate (Canadian T-Bill proxy).
+router.get('/portfolio/:portfolioId/risk-metrics', async (req, res) => {
+  try {
+    const { portfolioId } = req.params;
+    const stats = pnlCache.getStats();
+    const symbols = stats.symbols || [];
+
+    if (symbols.length === 0) {
+      return res.json({ success: false, error: 'No P&L data cached yet. Run Calculate P&L first.' });
+    }
+
+    // Aggregate daily portfolio value across all symbols
+    const dailyTotals = {}; // date -> { totalValue, totalInvested }
+    for (const symbol of symbols) {
+      const cached = pnlCache.get(symbol);
+      if (!cached || !cached.dailyRecords) continue;
+      for (const [date, rec] of Object.entries(cached.dailyRecords)) {
+        if (!dailyTotals[date]) dailyTotals[date] = { totalValue: 0, totalInvested: 0 };
+        dailyTotals[date].totalValue += rec.marketValue || 0;
+        dailyTotals[date].totalInvested += rec.costBasis || 0;
+      }
+    }
+
+    const dates = Object.keys(dailyTotals).sort();
+    if (dates.length < 30) {
+      return res.json({ success: false, error: 'Insufficient data — need at least 30 daily records.' });
+    }
+
+    // Daily returns
+    const returns = [];
+    for (let i = 1; i < dates.length; i++) {
+      const prev = dailyTotals[dates[i - 1]].totalValue;
+      const curr = dailyTotals[dates[i]].totalValue;
+      if (prev > 0) returns.push((curr - prev) / prev);
+    }
+
+    const n = returns.length;
+    const mean = returns.reduce((a, b) => a + b, 0) / n;
+    const annualReturn = mean * 252; // annualized
+
+    // Standard deviation of daily returns
+    const variance = returns.reduce((sum, r) => sum + (r - mean) ** 2, 0) / n;
+    const stdDev = Math.sqrt(variance);
+    const annualizedVol = stdDev * Math.sqrt(252);
+
+    // Risk-free rate (5% annual → daily)
+    const rfAnnual = 0.05;
+    const rfDaily = rfAnnual / 252;
+    const excessReturns = returns.map(r => r - rfDaily);
+    const excessMean = excessReturns.reduce((a, b) => a + b, 0) / n;
+
+    // Sharpe
+    const sharpe = annualizedVol > 0 ? (excessMean * 252) / (stdDev * Math.sqrt(252)) : null;
+
+    // Sortino — only downside deviation
+    const negativeReturns = excessReturns.filter(r => r < 0);
+    const downsideVariance = negativeReturns.length > 0
+      ? negativeReturns.reduce((sum, r) => sum + r ** 2, 0) / negativeReturns.length
+      : 0;
+    const downsideStdDev = Math.sqrt(downsideVariance) * Math.sqrt(252);
+    const sortino = downsideStdDev > 0 ? (excessMean * 252) / downsideStdDev : null;
+
+    // Max Drawdown
+    let peak = -Infinity;
+    let maxDrawdown = 0;
+    for (const date of dates) {
+      const val = dailyTotals[date].totalValue;
+      if (val > peak) peak = val;
+      const dd = peak > 0 ? (val - peak) / peak : 0;
+      if (dd < maxDrawdown) maxDrawdown = dd;
+    }
+    maxDrawdown = maxDrawdown * 100; // as %
+
+    // Calmar = annualized return / abs(max drawdown)
+    const calmar = maxDrawdown < 0 ? (annualReturn * 100) / Math.abs(maxDrawdown) : null;
+
+    // Period info
+    const startDate = dates[0];
+    const endDate = dates[dates.length - 1];
+    const dayCount = dates.length;
+
+    res.json({
+      success: true,
+      portfolioId,
+      metrics: {
+        annualReturn: annualReturn * 100,
+        annualizedVolatility: annualizedVol * 100,
+        sharpe: sharpe !== null ? Math.round(sharpe * 100) / 100 : null,
+        sortino: sortino !== null ? Math.round(sortino * 100) / 100 : null,
+        calmar: calmar !== null ? Math.round(calmar * 100) / 100 : null,
+        maxDrawdown,
+        riskFreeRate: rfAnnual * 100,
+        dayCount,
+        startDate,
+        endDate,
+      }
+    });
+  } catch (err) {
+    console.error('Risk metrics error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 module.exports = router;
