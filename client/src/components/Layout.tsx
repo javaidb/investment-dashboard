@@ -20,6 +20,7 @@ import {
   Waves,
   Settings,
   Search,
+  BarChart2,
 } from 'lucide-react';
 
 interface LayoutProps {
@@ -67,6 +68,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     { name: 'Insights', href: '/insights', icon: Lightbulb, desc: 'Timing, market, diversification, account' },
     { name: 'NewsBoard', href: '/newsboard', icon: Newspaper, desc: 'Signals, earnings, market conditions' },
     { name: 'Tax', href: '/tax', icon: Receipt, desc: 'TFSA room and account planning' },
+    { name: 'Research', href: '/research', icon: BarChart2, desc: 'Signal validation & pattern discovery engine' },
     { type: 'separator', label: 'Other' },
     { name: 'Risk', href: '/ratios', icon: Calculator, desc: 'Sharpe, beta, drawdown, risk metrics' },
     { name: 'Analysis', href: '/analysis', icon: Activity, desc: 'Technical analysis' },
