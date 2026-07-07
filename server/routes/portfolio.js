@@ -1486,6 +1486,43 @@ router.get('/insights', async (req, res) => {
   }
 });
 
+// Per-account share distribution (TFSA / RRSP / FHSA / Non-Reg)
+// Returns net shares per (symbol, account) so the frontend can multiply by its live currentValue,
+// ensuring account values always sum to the displayed portfolio total.
+// NOTE: must be before /:portfolioId to avoid parameter matching
+router.get('/account-breakdown', (req, res) => {
+  try {
+    const portfolios = loadPortfolios();
+    const masterPortfolio = portfolios.get(MASTER_PORTFOLIO_ID);
+    if (!masterPortfolio || !masterPortfolio.trades) {
+      return res.json({ symbolShares: {} });
+    }
+
+    const questradeAccountLookup = buildAccountTypeLookup();
+
+    // Net shares per (symbol, account)
+    const raw = {};
+    for (const trade of masterPortfolio.trades) {
+      const account = getAccountTypeFromTrade(trade, questradeAccountLookup);
+      const acct = ['TFSA','RRSP','FHSA','Non-Reg'].includes(account) ? account : 'Non-Reg';
+      if (!raw[trade.symbol]) raw[trade.symbol] = { TFSA: 0, RRSP: 0, FHSA: 0, 'Non-Reg': 0 };
+      if (trade.action === 'buy') raw[trade.symbol][acct] += trade.quantity;
+      else if (trade.action === 'sell') raw[trade.symbol][acct] -= trade.quantity;
+    }
+
+    // Drop symbols with no net holdings (fully sold)
+    const symbolShares = {};
+    for (const [sym, dist] of Object.entries(raw)) {
+      const total = Object.values(dist).reduce((s, v) => s + v, 0);
+      if (total > 0.001) symbolShares[sym] = dist;
+    }
+
+    res.json({ symbolShares });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to compute account breakdown', details: error.message });
+  }
+});
+
 // Get portfolio summary
 router.get('/:portfolioId', autoReprocessMiddleware, async (req, res) => {
   const { portfolioId } = req.params;
@@ -2907,6 +2944,21 @@ function processQuestradeRow(row, filename) {
   };
 }
 
+// Lightweight freshness map: { [symbol]: fetchedAt ISO string }
+router.get('/cache/freshness', (req, res) => {
+  try {
+    const freshness = {};
+    if (holdingsCache && holdingsCache.cache) {
+      for (const [symbol, data] of holdingsCache.cache.entries()) {
+        freshness[symbol] = data.fetchedAt || data.lastUpdated || null;
+      }
+    }
+    res.json({ success: true, freshness });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to get cache freshness' });
+  }
+});
+
 // Cache management endpoints
 router.get('/cache/stats', (req, res) => {
   try {
@@ -3212,6 +3264,61 @@ router.post('/cache/daily-changes', (req, res) => {
   }
 });
 
+// Batch endpoint to calculate 14-period RSI for multiple symbols from cached historical data
+router.post('/cache/rsi-data', (req, res) => {
+  try {
+    const { symbols } = req.body;
+    if (!Array.isArray(symbols) || symbols.length === 0) {
+      return res.status(400).json({ error: 'symbols array is required' });
+    }
+
+    const rsiData = {};
+    const period = 14;
+
+    symbols.forEach(symbol => {
+      try {
+        const cacheEntry = historicalDataCache.cache.get(symbol);
+        if (!cacheEntry || !cacheEntry.data || cacheEntry.data.length < period + 1) return;
+
+        const closes = [...cacheEntry.data]
+          .sort((a, b) => new Date(a.date) - new Date(b.date))
+          .map(d => d.close)
+          .filter(c => c > 0);
+
+        if (closes.length < period + 1) return;
+
+        // Wilder's smoothed RSI
+        const changes = closes.slice(1).map((c, i) => c - closes[i]);
+        let avgGain = 0, avgLoss = 0;
+        for (let i = 0; i < period; i++) {
+          if (changes[i] > 0) avgGain += changes[i];
+          else avgLoss += Math.abs(changes[i]);
+        }
+        avgGain /= period;
+        avgLoss /= period;
+
+        for (let i = period; i < changes.length; i++) {
+          const gain = changes[i] > 0 ? changes[i] : 0;
+          const loss = changes[i] < 0 ? Math.abs(changes[i]) : 0;
+          avgGain = (avgGain * (period - 1) + gain) / period;
+          avgLoss = (avgLoss * (period - 1) + loss) / period;
+        }
+
+        if (avgLoss === 0) { rsiData[symbol] = 100; return; }
+        const rs = avgGain / avgLoss;
+        rsiData[symbol] = Math.round(100 - 100 / (1 + rs));
+      } catch (err) {
+        console.warn(`RSI calc error for ${symbol}:`, err.message);
+      }
+    });
+
+    res.json({ success: true, rsiData });
+  } catch (error) {
+    console.error('RSI batch error:', error);
+    res.status(500).json({ error: 'Failed to calculate RSI' });
+  }
+});
+
 // Batch endpoint to get monthly changes for multiple symbols at once
 // Returns array of last 3 months of changes [month-2, month-1, this month]
 router.post('/cache/monthly-changes', (req, res) => {
@@ -3323,6 +3430,116 @@ router.post('/cache/quarterly-changes', (req, res) => {
   } catch (error) {
     console.error('Quarterly changes batch error:', error);
     res.status(500).json({ error: 'Failed to calculate quarterly changes' });
+  }
+});
+
+// 90-day daily portfolio value history for sparkline
+router.post('/cache/portfolio-history', (req, res) => {
+  try {
+    const { holdings } = req.body;
+    if (!Array.isArray(holdings) || holdings.length === 0) {
+      return res.status(400).json({ error: 'holdings array required' });
+    }
+
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - 130); // ~90 trading days
+    const startDate = cutoff.toISOString().split('T')[0];
+
+    // Build per-symbol price maps from historical cache
+    const priceMaps = {};
+    holdings.forEach(({ symbol }) => {
+      const entry = historicalDataCache.cache.get(symbol);
+      if (!entry?.data) return;
+      const map = new Map();
+      entry.data.filter(d => d.date >= startDate).forEach(d => map.set(d.date, d.close));
+      priceMaps[symbol] = map;
+    });
+
+    // Collect all trading dates covered by at least one symbol
+    const allDates = new Set();
+    Object.values(priceMaps).forEach(map => map.forEach((_, d) => allDates.add(d)));
+    const sortedDates = [...allDates].sort();
+    if (sortedDates.length === 0) return res.json({ success: true, history: [] });
+
+    // Use the full date range. Symbols with shorter cache history are back-seeded
+    // with their first known price so the chart always covers the full ~90-day span
+    // without truncation or jump artifacts.
+    const effectiveDates = sortedDates;
+    if (effectiveDates.length === 0) return res.json({ success: true, history: [] });
+
+    const filled = {};
+    holdings.forEach(({ symbol }) => {
+      if (!priceMaps[symbol]) return;
+      const mapDates = [...priceMaps[symbol].keys()].sort();
+      // Seed with the earliest known price so dates before data exists are filled.
+      let last = mapDates.length > 0 ? priceMaps[symbol].get(mapDates[0]) : null;
+      filled[symbol] = {};
+      effectiveDates.forEach(date => {
+        const p = priceMaps[symbol].get(date);
+        if (p != null) last = p;
+        if (last != null) filled[symbol][date] = last;
+      });
+    });
+
+    const totalCostBasis = holdings.reduce((s, h) => s + (h.costBasis || 0), 0);
+
+    const history = effectiveDates.map(date => {
+      let value = 0;
+      holdings.forEach(({ symbol, quantity }) => {
+        const p = filled[symbol]?.[date];
+        if (p != null) value += p * quantity;
+      });
+      return { date, value, pnl: value - totalCostBasis };
+    }).filter(d => d.value > 0);
+
+    // Drop the first 3 points — forward-fill seeding can still leave
+    // slight initialization artifacts on the earliest entries.
+    const trimmed = history.length > 6 ? history.slice(3) : history;
+
+    res.json({ success: true, history: trimmed });
+  } catch (err) {
+    console.error('Portfolio history error:', err);
+    res.status(500).json({ error: 'Failed to compute portfolio history' });
+  }
+});
+
+// YTD changes for portfolio symbols + SPY (always included for vs-S&P calc)
+router.post('/cache/ytd-changes', (req, res) => {
+  try {
+    const { symbols } = req.body;
+    if (!Array.isArray(symbols) || symbols.length === 0) {
+      return res.status(400).json({ error: 'symbols array is required' });
+    }
+
+    const allSymbols = [...new Set([...symbols, 'SPY'])];
+    const jan1 = new Date(new Date().getFullYear(), 0, 1).toISOString().split('T')[0];
+    const ytdChanges = {};
+
+    allSymbols.forEach(symbol => {
+      try {
+        const cacheEntry = historicalDataCache.cache.get(symbol);
+        if (!cacheEntry || !cacheEntry.data || cacheEntry.data.length === 0) return;
+
+        const sortedData = [...cacheEntry.data].sort((a, b) => new Date(a.date) - new Date(b.date));
+        const jan1Entry = sortedData.find(d => d.date >= jan1);
+        if (!jan1Entry) return;
+
+        const currentPrice = sortedData[sortedData.length - 1].close;
+        const jan1Price = jan1Entry.close;
+
+        if (currentPrice && jan1Price) {
+          ytdChanges[symbol] = ((currentPrice - jan1Price) / jan1Price) * 100;
+        }
+      } catch (err) {
+        console.warn(`⚠️ YTD change error for ${symbol}:`, err.message);
+      }
+    });
+
+    console.log(`✅ YTD changes: ${Object.keys(ytdChanges).length}/${allSymbols.length} symbols (SPY included)`);
+    res.json({ success: true, ytdChanges });
+  } catch (error) {
+    console.error('YTD changes batch error:', error);
+    res.status(500).json({ error: 'Failed to calculate YTD changes' });
   }
 });
 
@@ -4861,7 +5078,7 @@ function buildAccountTypeLookup() {
           else if (/rrsp/i.test(rawAccountType)) accountType = 'RRSP';
           else if (/fhsa/i.test(rawAccountType)) accountType = 'FHSA';
 
-          const normQty = String(parseFloat(quantity));
+          const normQty = String(Math.abs(parseFloat(quantity))); // CSV sells are negative; trade.quantity is always positive
           lookup.set(`${filename}|${symbol}|${transactionDate.substring(0, 10)}|${subType}|${normQty}`, accountType);
         }
       } catch (e) {
@@ -5032,6 +5249,36 @@ async function calculateAccountPlacements(trades, positions) {
 }
 
 // ── End Account Placement Analysis ────────────────────────────────────────────
+
+// ── Dividend Yield Batch Endpoint ─────────────────────────────────────────────
+// Returns dividend yields for all symbols that have been cached by the
+// rebalancing-recommendations fundamentals fetcher (dividend-cache.json).
+// Cached locally — no API calls here; zero latency.
+const DIVIDEND_CACHE_FILE = path.join(__dirname, '../data/cache/dividend-cache.json');
+
+router.get('/dividends', (req, res) => {
+  try {
+    if (!fs.existsSync(DIVIDEND_CACHE_FILE)) {
+      return res.json({ dividends: {} });
+    }
+    const raw = JSON.parse(fs.readFileSync(DIVIDEND_CACHE_FILE, 'utf8'));
+    const TTL_7D = 7 * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const dividends = {};
+    for (const [symbol, entry] of Object.entries(raw)) {
+      if (now - entry.fetchedAt < TTL_7D && entry.data) {
+        const yield_ = entry.data.dividendYieldTTM ?? entry.data.dividendYield ?? null;
+        if (yield_ !== null && yield_ !== undefined) {
+          dividends[symbol] = yield_;
+        }
+      }
+    }
+    res.json({ dividends });
+  } catch (err) {
+    console.error('Error reading dividend cache:', err.message);
+    res.json({ dividends: {} });
+  }
+});
 
 module.exports = router;
 
