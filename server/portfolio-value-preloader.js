@@ -2,7 +2,7 @@ const portfolioValueCache = require('./portfolio-value-cache');
 const historicalDataCache = require('./historical-cache');
 const fs = require('fs');
 const path = require('path');
-const axios = require('axios');
+const { getDailyRates, needsUsdToCadConversion } = require('./utils/currency');
 
 /**
  * PortfolioValuePreloader - Calculate Portfolio Value Over Time
@@ -21,21 +21,6 @@ class PortfolioValuePreloader {
   constructor() {
     this.portfoliosFile = path.join(__dirname, 'data', 'cache', 'portfolios.json');
     this.isPreloading = false;
-  }
-
-  // Currency conversion cache
-  async getUSDtoCADRate() {
-    try {
-      const response = await axios.get('https://api.exchangerate-api.com/v4/latest/USD', {
-        timeout: 10000
-      });
-      const rate = response.data.rates.CAD;
-      console.log(`✅ Fetched USD/CAD rate: ${rate}`);
-      return rate;
-    } catch (error) {
-      console.warn('⚠️ Failed to fetch USD/CAD rate, using fallback rate of 1.35');
-      return 1.35;
-    }
   }
 
   // Load portfolio from portfolios.json (same source as breakdown tab)
@@ -236,8 +221,42 @@ class PortfolioValuePreloader {
         tradesByDate.get(dateStr).push(trade);
       });
 
-      // Get USD to CAD rate
-      const USD_TO_CAD_RATE = await this.getUSDtoCADRate();
+      // Per-date USD→CAD rates: each historical day is valued at that day's
+      // rate, not today's (today's rate would distort the whole history)
+      const fxRates = await getDailyRates(firstTradeDate);
+
+      // Precompute per-symbol date→close maps once; the previous per-day
+      // .find() scans were O(days × symbols × dataPoints)
+      const priceMaps = new Map();
+      const getPriceMap = (symbol) => {
+        if (!priceMaps.has(symbol)) {
+          const historicalData = historicalDataCache.get(symbol, 'max');
+          const map = new Map();
+          if (historicalData && historicalData.data) {
+            for (const point of historicalData.data) {
+              map.set(new Date(point.date).toISOString().split('T')[0], point.close);
+            }
+          }
+          priceMaps.set(symbol, map);
+        }
+        return priceMaps.get(symbol);
+      };
+
+      // Close price in CAD for a symbol on a given day, forward-filling up to
+      // 10 days back; USD-quoted assets convert at the requested day's FX rate
+      const priceOn = (symbol, assetType, dateStr, tradingDay) => {
+        const map = getPriceMap(symbol);
+        let raw = map.get(dateStr);
+        if (raw === undefined) {
+          const lookbackDate = new Date(tradingDay);
+          for (let i = 1; i <= 10 && raw === undefined; i++) {
+            lookbackDate.setDate(lookbackDate.getDate() - 1);
+            raw = map.get(lookbackDate.toISOString().split('T')[0]);
+          }
+        }
+        if (raw === undefined || raw === null) return null;
+        return needsUsdToCadConversion(symbol, assetType) ? raw * fxRates.get(dateStr) : raw;
+      };
 
       // Track holdings for each symbol using average cost basis
       const holdingsBySymbol = new Map();
@@ -270,8 +289,8 @@ class PortfolioValuePreloader {
 
           const holding = holdingsBySymbol.get(symbol);
 
-          // Convert USD trade amounts to CAD (same as breakdown tab logic)
-          const tradeAmountCAD = trade.currency === 'USD' ? total * USD_TO_CAD_RATE : total;
+          // Convert USD trade amounts to CAD at the trade date's rate
+          const tradeAmountCAD = trade.currency === 'USD' ? total * fxRates.get(dateStr) : total;
 
           if (action === 'buy') {
             holding.shares += quantity;
@@ -339,56 +358,8 @@ class PortfolioValuePreloader {
 
         for (const [symbol, holding] of holdingsBySymbol.entries()) {
           if (holding.shares > 0) {
-            // Get closing price for this symbol on this day
-            const historicalData = historicalDataCache.get(symbol, 'max');
-
-            let closePrice = null;
-            if (historicalData && historicalData.data) {
-              // Find price for this specific day
-              const priceData = historicalData.data.find(d => {
-                const dataDate = new Date(d.date).toISOString().split('T')[0];
-                return dataDate === dateStr;
-              });
-
-              if (priceData) {
-                closePrice = priceData.close;
-
-                // Convert USD to CAD if needed
-                // Determine currency by symbol pattern (same logic as pnl-calculator)
-                const isCanadianStock = symbol.endsWith('.TO');
-                const isCrypto = holding.type === 'c';
-                const isUSStock = holding.type === 's' && !isCanadianStock;
-                const historicalCurrency = (isUSStock || isCrypto) ? 'USD' : 'CAD';
-
-                if (historicalCurrency === 'USD') {
-                  closePrice = closePrice * USD_TO_CAD_RATE;
-                }
-              } else {
-                // No price for this day, try to find nearest previous day
-                let lookbackDate = new Date(tradingDay);
-                for (let i = 1; i <= 10; i++) {
-                  lookbackDate.setDate(lookbackDate.getDate() - 1);
-                  const lookbackStr = lookbackDate.toISOString().split('T')[0];
-                  const lookbackData = historicalData.data.find(d => {
-                    const dataDate = new Date(d.date).toISOString().split('T')[0];
-                    return dataDate === lookbackStr;
-                  });
-                  if (lookbackData) {
-                    closePrice = lookbackData.close;
-                    // Determine currency by symbol pattern (same logic as pnl-calculator)
-                    const isCanadianStock = symbol.endsWith('.TO');
-                    const isCrypto = holding.type === 'c';
-                    const isUSStock = holding.type === 's' && !isCanadianStock;
-                    const historicalCurrency = (isUSStock || isCrypto) ? 'USD' : 'CAD';
-
-                    if (historicalCurrency === 'USD') {
-                      closePrice = closePrice * USD_TO_CAD_RATE;
-                    }
-                    break;
-                  }
-                }
-              }
-            }
+            // Closing price for this symbol on this day (CAD, forward-filled)
+            const closePrice = priceOn(symbol, holding.type, dateStr, tradingDay);
 
             // Calculate cost basis regardless of whether we have a price
             const averagePrice = holding.totalBuyShares > 0 ? holding.totalBuyAmount / holding.totalBuyShares : 0;
