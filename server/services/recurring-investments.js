@@ -33,7 +33,8 @@ async function fetchCanadianFundHistory(symbol, startDate) {
   }).filter(d => d.close > 0);
 }
 
-const { fetchYahooChart } = require('../utils/yahoo-finance');
+const { fetchYahooChart, isCanadianListed } = require('../utils/yahoo-finance');
+const { getUSDtoCADRate } = require('../utils/currency');
 
 /**
  * Thin wrapper around fetchYahooChart that returns the shape expected by
@@ -44,9 +45,7 @@ async function fetchYahooWithFallback(symbol, period1, period2) {
   if (!fetched) return null;
   const result = fetched.data.chart.result[0];
   const closes = result.indicators.quote[0].close || [];
-  const isCAD = fetched.resolvedSymbol.endsWith('.TO')
-    || fetched.resolvedSymbol.endsWith('.V')
-    || fetched.resolvedSymbol.endsWith('.CN');
+  const isCAD = isCanadianListed(fetched.resolvedSymbol);
   return { timestamps: result.timestamp || [], closes, isCAD, resolvedSymbol: fetched.resolvedSymbol };
 }
 
@@ -271,14 +270,8 @@ async function calculateInvestmentMetrics(investment) {
   const recurringInvested = contributions.reduce((sum, contrib) => sum + contrib.amount, 0);
   const totalInvested = investment.initialAmount + recurringInvested;
 
-  // Fetch USD/CAD exchange rate
-  let usdToCAD = 1.41;
-  try {
-    const exchangeResponse = await axios.get('https://api.exchangerate-api.com/v4/latest/USD');
-    usdToCAD = exchangeResponse.data.rates.CAD || 1.41;
-  } catch (error) {
-    console.warn('Could not fetch exchange rate, using default:', error.message);
-  }
+  // Shared USD/CAD service (cached, with persisted last-good fallback)
+  const usdToCAD = await getUSDtoCADRate();
 
   // Calculate actual shares purchased at each contribution date
   let totalShares = 0;
