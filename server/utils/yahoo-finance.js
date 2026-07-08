@@ -44,4 +44,9 @@ async function fetchYahooChart(symbol, params = {}, timeout = 8000) {
   return null;
 }
 
-module.exports = { fetchYahooChart };
+// Canadian listings (TSX/TSXV/CSE) are quoted in CAD on Yahoo
+function isCanadianListed(symbol) {
+  return CANADIAN_SUFFIXES.some(suffix => symbol.endsWith(suffix));
+}
+
+module.exports = { fetchYahooChart, isCanadianListed, CANADIAN_SUFFIXES };
