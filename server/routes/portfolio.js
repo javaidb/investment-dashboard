@@ -8,6 +8,7 @@ const holdingsCache = require('../cache');
 const historicalDataCache = require('../historical-cache');
 const watchlistCache = require('../watchlist-cache');
 const fileTracker = require('../file-tracker');
+const questradeSync = require('../services/questrade-sync');
 const { fetchYahooChart } = require('../utils/yahoo-finance');
 // Lazy-required to avoid circular dependency at module load time
 let _getFundamentals = null;
@@ -2066,7 +2067,7 @@ function checkFileModifications() {
 }
 
 // Helper function to proactively cache ALL asset prices from portfolio holdings
-async function cacheStockPricesFromHoldings(holdings) {
+async function cacheStockPricesFromHoldings(holdings, options = {}) {
   if (!holdings || !Array.isArray(holdings)) {
     console.log('📊 No holdings provided for price caching');
     return;
@@ -2098,7 +2099,14 @@ async function cacheStockPricesFromHoldings(holdings) {
   // Combine portfolio holdings and custom holdings, removing duplicates
   const symbolSet = new Set(portfolioHoldings.map(h => h.symbol.toUpperCase()));
   const uniqueCustomHoldings = customHoldings.filter(h => !symbolSet.has(h.symbol.toUpperCase()));
-  const allHoldings = [...portfolioHoldings, ...uniqueCustomHoldings];
+  let allHoldings = [...portfolioHoldings, ...uniqueCustomHoldings];
+
+  // Background refreshes outside market hours only need crypto - stock prices are frozen at the close
+  if (options.skipStocks) {
+    const stockCount = allHoldings.filter(h => h.type === 's').length;
+    allHoldings = allHoldings.filter(h => h.type !== 's');
+    console.log(`🌙 Market closed - skipping ${stockCount} stock symbols, refreshing ${allHoldings.length} crypto symbols only`);
+  }
 
   if (allHoldings.length === 0) {
     console.log('📊 No holdings found for caching');
@@ -3885,11 +3893,14 @@ async function processUploadedFiles(req, res) {
     console.log('📁 Found files:', allFiles.map(f => f.name));
     console.log(`⏱️ Processing timeout set to ${PROCESSING_TIMEOUT / 1000} seconds`);
 
-    if (allFiles.length === 0) {
-      console.log('❌ No CSV files found in uploads directory');
+    // Trades synced from the Questrade API act as an additional virtual source
+    const questradeApiRows = questradeSync.getRows();
+
+    if (allFiles.length === 0 && questradeApiRows.length === 0) {
+      console.log('❌ No CSV files found in uploads directory and no Questrade API trades synced');
       return res.status(404).json({
-        error: 'No CSV files found in uploads directory',
-        suggestion: 'Please place CSV files in server/uploads/wealthsimple/, server/uploads/crypto/, or server/uploads/questrade/ directories'
+        error: 'No trade data found',
+        suggestion: 'Place CSV files in server/uploads/wealthsimple/, server/uploads/crypto/, or server/uploads/questrade/ directories, or connect the Questrade API and sync'
       });
     }
 
@@ -4037,6 +4048,61 @@ async function processUploadedFiles(req, res) {
             resolve(); // Continue with other files instead of rejecting
           });
       });
+    }
+
+    // ── Questrade API trades (virtual source) ────────────────────────────
+    // Rows synced from the Questrade API are stored in the same shape as
+    // Questrade CSV rows and flow through processQuestradeRow like any
+    // uploaded file. Trades on or before the manual-CSV coverage boundary
+    // are excluded so API data never double-counts CSV-exported trades.
+    const QUESTRADE_API_SOURCE = 'questrade-api';
+    if (questradeApiRows.length > 0) {
+      currentFiles.add(QUESTRADE_API_SOURCE); // protect from deleted-file cleanup below
+
+      const questradeCsvBoundary = questradeSync.computeCsvBoundary(
+        allFiles.filter(f => f.folder === 'questrade').map(f => f.name)
+      );
+      const boundaryDay = questradeCsvBoundary ? questradeSync.toDayString(questradeCsvBoundary) : null;
+      const mergeableRows = boundaryDay
+        ? questradeApiRows.filter(row => (row['Transaction Date'] || '').slice(0, 10) > boundaryDay)
+        : questradeApiRows;
+
+      const apiChecksum = crypto.createHash('md5')
+        .update(JSON.stringify(mergeableRows.map(row => row._id)))
+        .digest('hex');
+      const existingApiData = existingFileRegistry[QUESTRADE_API_SOURCE];
+
+      if (existingApiData && existingApiData.checksum === apiChecksum) {
+        console.log(`   ⏭️  Questrade API trades unchanged, keeping existing ${existingApiData.tradeCount} trades`);
+        newFileRegistry[QUESTRADE_API_SOURCE] = existingApiData;
+      } else {
+        if (existingApiData && Array.isArray(existingApiData.tradeIds)) {
+          existingApiData.tradeIds.forEach(tradeId => allTradesMap.delete(tradeId));
+        }
+
+        const apiTradeIds = [];
+        for (const row of mergeableRows) {
+          const trade = processQuestradeRow({ ...row }, QUESTRADE_API_SOURCE);
+          if (!trade) continue;
+          trade.id = `${QUESTRADE_API_SOURCE}-${row._id}`;
+          trade.sourceFile = QUESTRADE_API_SOURCE;
+          trade.folder = 'questrade';
+          allTradesMap.set(trade.id, trade);
+          apiTradeIds.push(trade.id);
+        }
+
+        newFileRegistry[QUESTRADE_API_SOURCE] = {
+          checksum: apiChecksum,
+          processedAt: new Date().toISOString(),
+          folder: 'questrade',
+          tradeCount: apiTradeIds.length,
+          tradeIds: apiTradeIds,
+          source: 'questrade-api'
+        };
+        console.log(`🔌 Questrade API: merged ${apiTradeIds.length} trades` +
+          (boundaryDay ? ` after CSV coverage end ${boundaryDay}` : '') +
+          ` (${questradeApiRows.length - mergeableRows.length} skipped as CSV-covered)`);
+      }
     }
 
     // Handle deleted files - remove their trades from the master portfolio
@@ -5284,3 +5350,5 @@ module.exports = router;
 
 // Export the cache function for startup initialization
 module.exports.cacheStockPricesFromHoldings = cacheStockPricesFromHoldings;
+module.exports.processUploadedFiles = processUploadedFiles;
+module.exports.processQuestradeRow = processQuestradeRow;
