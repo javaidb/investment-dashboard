@@ -59,6 +59,27 @@ interface FileTrackingStatus {
   message: string;
 }
 
+interface QuestradeStatus {
+  success: boolean;
+  configured: boolean;
+  tokenUpdatedAt: string | null;
+  lastSyncedAt: string | null;
+  accounts: Record<string, { type: string; coveredUntil: string }>;
+  apiTradeRows: number;
+  csvBoundary: string | null;
+}
+
+interface QuestradeSyncResult {
+  success: boolean;
+  sync: {
+    tradeRowsStored: number;
+    activitiesFetched: number;
+    totalRowsInStore: number;
+    lastSyncedAt: string;
+  };
+  reprocess: { triggered: boolean; message?: string };
+}
+
 const mono = "'IBM Plex Mono', 'Courier New', monospace";
 
 const Portfolio: React.FC = () => {
@@ -113,6 +134,29 @@ const Portfolio: React.FC = () => {
     async () => (await axios.post('/api/portfolio/auto-process')).data,
     { onSuccess: () => { queryClient.invalidateQueries('portfolios'); refetchFileStatus(); } }
   );
+
+  const [qtToken, setQtToken] = useState('');
+
+  const { data: qtStatus, refetch: refetchQtStatus } = useQuery<QuestradeStatus>(
+    'questradeStatus',
+    async () => (await axios.get('/api/questrade/status')).data
+  );
+
+  const qtConnectMutation = useMutation(
+    async (token: string) => (await axios.post('/api/questrade/token', { refreshToken: token })).data,
+    { onSuccess: () => { setQtToken(''); refetchQtStatus(); } }
+  );
+
+  const qtSyncMutation = useMutation<QuestradeSyncResult>(
+    async () => (await axios.post('/api/questrade/sync')).data,
+    { onSuccess: () => { queryClient.invalidateQueries('portfolios'); refetchQtStatus(); refetchFileStatus(); } }
+  );
+
+  const apiErrorText = (err: unknown) =>
+    (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+    (err as Error)?.message || 'Request failed';
+
+  const fmtDateTime = (iso: string | null) => iso ? new Date(iso).toLocaleString('en-CA') : '—';
 
   const onDrop = useCallback((acceptedFiles: File[]) => { setUploadedFile(acceptedFiles[0]); }, []);
   const { getRootProps, getInputProps, isDragActive } = useDropzone({ onDrop, accept: { 'text/csv': ['.csv'] }, multiple: false });
@@ -199,6 +243,88 @@ const Portfolio: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* Questrade API Sync */}
+      <div style={card}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <div style={{ fontFamily: mono, fontSize: '13px', fontWeight: 700, color: '#e2e8f0' }}>Questrade API Sync</div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: qtStatus?.configured ? '#4ade80' : '#4a5568', display: 'inline-block' }} />
+              <span style={{ fontFamily: mono, fontSize: '10px', fontWeight: 700, color: qtStatus?.configured ? '#4ade80' : '#64748b', letterSpacing: '0.1em', textTransform: 'uppercase' }}>
+                {qtStatus?.configured ? 'Connected' : 'Not connected'}
+              </span>
+            </div>
+          </div>
+          {qtStatus?.configured && (
+            <button style={{ ...btnPrimary, opacity: qtSyncMutation.isLoading ? 0.6 : 1 }}
+              onClick={() => qtSyncMutation.mutate()} disabled={qtSyncMutation.isLoading}
+              onMouseEnter={e => { e.currentTarget.style.backgroundColor = 'rgba(0,212,170,0.14)'; }}
+              onMouseLeave={e => { e.currentTarget.style.backgroundColor = 'rgba(0,212,170,0.08)'; }}>
+              <RefreshCw style={{ width: '12px', height: '12px' }} className={qtSyncMutation.isLoading ? 'animate-spin' : ''} />
+              {qtSyncMutation.isLoading ? 'Syncing…' : 'Sync Now'}
+            </button>
+          )}
+        </div>
+
+        {qtStatus?.configured && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', marginBottom: '14px' }}>
+            {[
+              { label: 'Last Synced', value: qtStatus.lastSyncedAt ? fmtDateTime(qtStatus.lastSyncedAt) : 'Never' },
+              { label: 'Accounts', value: Object.keys(qtStatus.accounts || {}).length || '—' },
+              { label: 'API Trades', value: qtStatus.apiTradeRows },
+              { label: 'CSV Coverage Until', value: qtStatus.csvBoundary ? new Date(qtStatus.csvBoundary).toLocaleDateString('en-CA') : '—' },
+            ].map(({ label, value }) => (
+              <div key={label} style={{ textAlign: 'center', padding: '12px', background: '#141820', border: '1px solid #1e2535', borderRadius: '6px' }}>
+                <div style={{ fontFamily: mono, fontSize: '13px', fontWeight: 700, color: '#60a5fa' }}>{value}</div>
+                <div style={{ ...sectionLabel, marginTop: '4px' }}>{label}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+          <input
+            type="password"
+            value={qtToken}
+            onChange={e => setQtToken(e.target.value)}
+            placeholder={qtStatus?.configured ? 'Paste a new refresh token to reconnect' : 'Paste refresh token from Questrade API centre'}
+            style={{
+              flex: 1, padding: '8px 12px', fontFamily: mono, fontSize: '12px',
+              color: '#e2e8f0', background: '#0d111a', border: '1px solid #1e2535',
+              borderRadius: '4px', outline: 'none',
+            }}
+          />
+          <button
+            style={{ ...btnSecondary, opacity: (!qtToken.trim() || qtConnectMutation.isLoading) ? 0.5 : 1 }}
+            onClick={() => qtToken.trim() && qtConnectMutation.mutate(qtToken.trim())}
+            disabled={!qtToken.trim() || qtConnectMutation.isLoading}>
+            {qtConnectMutation.isLoading ? 'Connecting…' : qtStatus?.configured ? 'Reconnect' : 'Connect'}
+          </button>
+        </div>
+
+        {qtConnectMutation.isError && (
+          <div style={{ fontFamily: mono, fontSize: '11px', color: '#f87171', marginTop: '10px' }}>{apiErrorText(qtConnectMutation.error)}</div>
+        )}
+        {qtConnectMutation.isSuccess && (
+          <div style={{ fontFamily: mono, fontSize: '11px', color: '#4ade80', marginTop: '10px' }}>{(qtConnectMutation.data as { message?: string })?.message}</div>
+        )}
+        {qtSyncMutation.isError && (
+          <div style={{ fontFamily: mono, fontSize: '11px', color: '#f87171', marginTop: '10px' }}>{apiErrorText(qtSyncMutation.error)}</div>
+        )}
+        {qtSyncMutation.isSuccess && qtSyncMutation.data && (
+          <div style={{ fontFamily: mono, fontSize: '11px', color: '#4ade80', marginTop: '10px' }}>
+            Synced {qtSyncMutation.data.sync.tradeRowsStored} trade{qtSyncMutation.data.sync.tradeRowsStored === 1 ? '' : 's'}
+            {qtSyncMutation.data.reprocess.triggered ? ' — portfolio reprocessed' : ' — no new trades, portfolio unchanged'}
+          </div>
+        )}
+        {!qtStatus?.configured && (
+          <div style={{ fontFamily: mono, fontSize: '11px', color: '#64748b', marginTop: '10px' }}>
+            Generate a token at Questrade → App Hub → API centre → Register a personal app → Generate new token.
+            Once connected, trades sync automatically after the CSV coverage date — no more manual Activities exports.
+          </div>
+        )}
+      </div>
 
       {/* Upload */}
       <div style={card}>
