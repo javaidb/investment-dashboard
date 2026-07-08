@@ -13,6 +13,9 @@ import pandas as pd
 from pathlib import Path
 
 CACHE_DIR = Path(__file__).parent.parent / 'server' / 'data' / 'cache'
+# Per-symbol cache files (current layout); the monolithic historical-cache.json
+# is the legacy fallback for repos that haven't been migrated yet.
+HIST_CACHE_DIR = CACHE_DIR / 'historical'
 HIST_CACHE_FILE = CACHE_DIR / 'historical-cache.json'
 
 # Must match JS KNOWN_CRYPTOS set
@@ -188,15 +191,34 @@ def _compute_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
 
 # ── Public loader ────────────────────────────────────────────────────────────
 
+def _load_historical_cache() -> dict:
+    """Return {symbol: entry} from the per-symbol cache dir, falling back to
+    the legacy monolithic historical-cache.json."""
+    if HIST_CACHE_DIR.is_dir():
+        print(f'📂 Loading per-symbol cache from {HIST_CACHE_DIR} ...')
+        raw = {}
+        for file in sorted(HIST_CACHE_DIR.glob('*.json')):
+            try:
+                with open(file, 'r', encoding='utf-8') as f:
+                    entry = json.load(f)
+                raw[entry.get('symbol', file.stem)] = entry
+            except (json.JSONDecodeError, OSError) as exc:
+                print(f'⚠️  Skipping unreadable cache file {file.name}: {exc}')
+        if raw:
+            return raw
+    print(f'📂 Loading {HIST_CACHE_FILE} ...')
+    with open(HIST_CACHE_FILE, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+
+
 def load_all_data(status: dict = None) -> dict:
     """
     Load historical-cache.json, compute indicators for all tickers with
     sufficient history (≥ MIN_HISTORY days). Returns dict of
     {symbol: {'df': DataFrame, 'asset_class': str}}.
     """
-    print(f'📂 Loading {HIST_CACHE_FILE} ...')
-    with open(HIST_CACHE_FILE, 'r', encoding='utf-8') as f:
-        raw = json.load(f)
+    raw = _load_historical_cache()
 
     ticker_data = {}
     symbols = list(raw.keys())
