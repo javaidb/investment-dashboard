@@ -5,8 +5,18 @@ class HoldingsCache {
   constructor() {
     this.cacheFile = path.join(__dirname, 'data', 'cache', 'holdings-cache.json');
     this.cache = new Map();
+    this.saveTimer = null;
     this.ensureCacheDirectory();
     this.loadCache();
+
+    // Flush any pending debounced save on shutdown ('exit' handlers must be sync)
+    process.on('exit', () => {
+      if (this.saveTimer) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+        this.saveNow();
+      }
+    });
   }
 
   // Ensure cache directory exists
@@ -39,12 +49,29 @@ class HoldingsCache {
     }
   }
 
-  // Save cache to file
+  // Debounced save: refresh passes call set() once per symbol, and rewriting
+  // the whole file on each of those calls blocked the event loop N times per
+  // pass. Writes are coalesced into one file write shortly after the burst.
   saveCache() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveNow();
+    }, 500);
+    // Don't keep the process alive just to flush a cache write
+    if (typeof this.saveTimer.unref === 'function') {
+      this.saveTimer.unref();
+    }
+  }
+
+  // Immediate write (atomic via temp file + rename)
+  saveNow() {
     try {
       this.ensureCacheDirectory();
       const cacheData = Object.fromEntries(this.cache);
-      fs.writeFileSync(this.cacheFile, JSON.stringify(cacheData, null, 2));
+      const tmpFile = `${this.cacheFile}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(cacheData, null, 2));
+      fs.renameSync(tmpFile, this.cacheFile);
     } catch (error) {
       console.error('❌ Could not save holdings cache:', error.message);
     }
@@ -139,7 +166,7 @@ class HoldingsCache {
   clearAll() {
     const count = this.cache.size;
     this.cache.clear();
-    this.saveCache();
+    this.saveNow(); // Destructive - persist immediately, not debounced
     console.log(`🧹 Manually cleared ${count} cache entries`);
     return count;
   }
