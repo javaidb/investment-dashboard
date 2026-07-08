@@ -10,6 +10,7 @@ const watchlistCache = require('../watchlist-cache');
 const fileTracker = require('../file-tracker');
 const questradeSync = require('../services/questrade-sync');
 const { fetchYahooChart } = require('../utils/yahoo-finance');
+const { getUSDtoCADRate } = require('../utils/currency');
 // Lazy-required to avoid circular dependency at module load time
 let _getFundamentals = null;
 function getFundamentalsLazy(symbol) {
@@ -414,75 +415,68 @@ const activeRequests = new Map(); // Track active requests to prevent duplicates
 const portfolioRequestQueue = new Map(); // Queue for portfolio requests
 
 // Middleware to automatically check for file modifications and reprocess if needed
-const autoReprocessMiddleware = async (req, res, next) => {
+// Throttle the synchronous CSV-modification scan so it doesn't run on every
+// portfolio GET (it stats every tracked upload file)
+let lastModificationCheckAt = 0;
+const MODIFICATION_CHECK_INTERVAL_MS = 30 * 1000;
+
+// Reprocess CSVs in the background when uploads changed on disk. Requests are
+// served from existing data immediately; the refreshed portfolios are swapped
+// in when processing completes. The isProcessing flag prevents overlap.
+function startBackgroundReprocess() {
+  isProcessing = true;
+  const fakeReq = { body: {}, params: {}, query: {} };
+  const fakeRes = {
+    json: () => {
+      console.log('✅ Background auto-reprocessing completed');
+      const updatedPortfolios = loadPortfolios();
+      for (const [id, portfolio] of updatedPortfolios.entries()) {
+        portfolios.set(id, portfolio);
+      }
+      console.log('📊 Reloaded portfolios after auto-processing');
+      isProcessing = false;
+    },
+    status: () => ({
+      json: (data) => {
+        console.warn('⚠️ Background auto-reprocessing failed:', data);
+        isProcessing = false;
+      }
+    })
+  };
+
+  processUploadedFiles(fakeReq, fakeRes).catch(error => {
+    console.warn('⚠️ Background auto-reprocessing error:', error.message);
+    isProcessing = false;
+  });
+}
+
+const autoReprocessMiddleware = (req, res, next) => {
   try {
     // Skip auto-check for certain endpoints to avoid infinite loops
     const skipPaths = ['/process-uploaded', '/auto-process', '/check-modifications', '/upload'];
     const shouldSkip = skipPaths.some(path => req.path.includes(path));
-    
+
     if (shouldSkip || isProcessing) {
-      console.log(`⏭️ Skipping auto-reprocess check for ${req.path} (${shouldSkip ? 'excluded path' : 'already processing'})`);
       return next();
     }
 
-    console.log('🔄 Auto-checking for file modifications...');
-    const modificationCheck = checkFileModifications();
-    
-    if (modificationCheck.hasOutdatedFiles) {
-      console.log(`📄 Found ${modificationCheck.outdatedFiles.length} outdated files, auto-reprocessing...`);
-      console.log(`📄 Outdated files: ${modificationCheck.outdatedFiles.map(f => f.name).join(', ')}`);
-      
-      // Set processing flag to prevent concurrent processing
-      isProcessing = true;
-      
-      try {
-        // Trigger auto-reprocessing synchronously
-        await new Promise((resolve, reject) => {
-          const fakeReq = { body: {}, params: {}, query: {} };
-          const fakeRes = {
-            json: (data) => {
-              console.log('✅ Auto-reprocessing completed successfully');
-              // Reload portfolios from updated cache
-              const updatedPortfolios = loadPortfolios();
-              for (const [id, portfolio] of updatedPortfolios.entries()) {
-                portfolios.set(id, portfolio);
-              }
-              resolve(data);
-            },
-            status: (code) => ({
-              json: (data) => {
-                console.warn('⚠️ Auto-reprocessing failed:', data);
-                resolve(null); // Continue with existing data
-              }
-            })
-          };
-          
-          processUploadedFiles(fakeReq, fakeRes).catch(error => {
-            console.warn('⚠️ Auto-reprocessing error:', error.message);
-            resolve(null); // Continue with existing data
-          });
-        });
-        
-        console.log('📊 Reloaded portfolios after auto-processing');
-      } catch (autoProcessError) {
-        console.warn('⚠️ Auto-reprocessing failed, continuing with existing data:', autoProcessError.message);
-      } finally {
-        isProcessing = false;
-      }
-    } else {
-      console.log('✅ All files are up to date, no reprocessing needed');
+    if (Date.now() - lastModificationCheckAt < MODIFICATION_CHECK_INTERVAL_MS) {
+      return next();
     }
-    
+    lastModificationCheckAt = Date.now();
+
+    const modificationCheck = checkFileModifications();
+    if (modificationCheck.hasOutdatedFiles) {
+      console.log(`📄 Found ${modificationCheck.outdatedFiles.length} outdated files, reprocessing in background: ${modificationCheck.outdatedFiles.map(f => f.name).join(', ')}`);
+      startBackgroundReprocess();
+    }
+
     next();
   } catch (error) {
     console.error('❌ Auto-reprocess middleware error:', error.message);
     next(); // Continue even if auto-reprocessing fails
   }
 };
-
-// Currency conversion cache
-const currencyCache = new Map();
-const CURRENCY_CACHE_DURATION = 60 * 60 * 1000; // 1 hour
 
 // Request deduplication utility
 function deduplicateRequest(key, requestPromise) {
@@ -519,39 +513,6 @@ async function queueRequest(queueKey, operation) {
 }
 
 // Helper function to get USD to CAD exchange rate
-async function getUSDtoCADRate() {
-  const cacheKey = 'usd_cad_rate';
-  const cached = currencyCache.get(cacheKey);
-  
-  if (cached && Date.now() - cached.timestamp < CURRENCY_CACHE_DURATION) {
-    console.log(`✅ Using cached USD/CAD rate: ${cached.rate}`);
-    return cached.rate;
-  }
-
-  try {
-    console.log('🌐 Fetching USD/CAD exchange rate...');
-    // Using a free currency API (you can replace with your preferred service)
-    const response = await axios.get('https://api.exchangerate-api.com/v4/latest/USD', {
-      timeout: 10000
-    });
-    
-    const rate = response.data.rates.CAD;
-    console.log(`✅ Fetched USD/CAD rate: ${rate}`);
-    
-    // Cache the rate
-    currencyCache.set(cacheKey, {
-      rate: rate,
-      timestamp: Date.now()
-    });
-    
-    return rate;
-  } catch (error) {
-    console.warn('⚠️ Failed to fetch USD/CAD rate, using fallback rate of 1.35');
-    // Fallback rate (approximate USD/CAD rate)
-    return 1.35;
-  }
-}
-
 // Upload and process CSV file
 router.post('/upload', upload.single('trades'), async (req, res) => {
   try {
@@ -761,7 +722,10 @@ router.get('/:portfolioId/monthly', autoReprocessMiddleware, async (req, res) =>
     // The monthly endpoint should get updated portfolio data with current prices first
     // Since the stored portfolio might not have the latest prices, use cache-based data
     let holdingsWithPrices = [];
-    
+
+    // Spot rate used only when a cached entry predates exchangeRate tracking
+    const monthlySpotRate = await getUSDtoCADRate();
+
     if (portfolio.holdings && Array.isArray(portfolio.holdings)) {
       holdingsWithPrices = portfolio.holdings.map(holding => {
         try {
@@ -776,7 +740,7 @@ router.get('/:portfolioId/monthly', autoReprocessMiddleware, async (req, res) =>
               cachedData.cadPrice !== null &&
               !isNaN(cachedData.cadPrice)) {
             const cadPrice = Number(cachedData.cadPrice) || 0;
-            const exchangeRate = Number(cachedData.exchangeRate) || 1.35;
+            const exchangeRate = Number(cachedData.exchangeRate) || monthlySpotRate;
 
             // Convert USD holdings to CAD for calculations
             const totalInvestedCAD = holding.currency === 'USD' ? (Number(holding.totalInvested) || 0) * exchangeRate : (Number(holding.totalInvested) || 0);
@@ -800,47 +764,13 @@ router.get('/:portfolioId/monthly', autoReprocessMiddleware, async (req, res) =>
               totalPnL: totalPnL,
               totalPnLPercent: totalPnLPercent,
               usdPrice: Number(cachedData.usdPrice) || 0,
-              exchangeRate: Number(cachedData.exchangeRate) || 1.35,
+              exchangeRate: exchangeRate,
               cacheUsed: true
             };
           }
           
-          // Use fallback prices only for crypto, not for stocks
-          let fallbackPrice = null;
-          let companyName = holding.symbol;
-          
-          if (holding.type === 'c') {
-            fallbackPrice = getCryptoFallbackPrice(holding.symbol);
-            companyName = getCryptoName(holding.symbol);
-            
-            if (fallbackPrice) {
-              const exchangeRate = 1.35; // fallback exchange rate
-              const cadPrice = fallbackPrice * exchangeRate;
-              const currentValue = cadPrice * (holding.quantity || 0);
-              const unrealizedPnL = currentValue - (holding.totalInvested || 0);
-              const totalPnL = unrealizedPnL + (holding.realizedPnL || 0);
-              const totalAmtInv1 = holding.totalAmountInvested || holding.totalInvested || 0;
-              const netInvested1 = totalAmtInv1 - (Number(holding.amountSold) || 0);
-              const pnlDenominator1 = (totalPnL >= 0 && netInvested1 > 0) ? netInvested1 : totalAmtInv1;
-              const totalPnLPercent = pnlDenominator1 > 0 ? (totalPnL / pnlDenominator1) * 100 : 0;
-
-              return {
-                ...holding,
-                companyName: companyName,
-                currentPrice: cadPrice,
-                currentValue: currentValue,
-                unrealizedPnL: unrealizedPnL,
-                totalPnL: totalPnL,
-                totalPnLPercent: totalPnLPercent,
-                usdPrice: fallbackPrice,
-                exchangeRate: exchangeRate,
-                cacheUsed: false,
-                fallbackUsed: true
-              };
-            }
-          }
-          
-          // Return holding with existing price data if available
+          // No cached price - never fabricate one. Include the holding only
+          // if it already carries price data.
           return holding.currentPrice ? holding : null;
         } catch (error) {
           console.error(`Error processing holding ${holding?.symbol}:`, error);
@@ -1525,6 +1455,34 @@ router.get('/account-breakdown', (req, res) => {
 });
 
 // Get portfolio summary
+const DIVIDEND_CACHE_FILE = path.join(__dirname, '../data/cache/dividend-cache.json');
+
+// NOTE: must stay registered before GET /:portfolioId or that param route
+// captures the "dividends" path segment
+router.get('/dividends', (req, res) => {
+  try {
+    if (!fs.existsSync(DIVIDEND_CACHE_FILE)) {
+      return res.json({ dividends: {} });
+    }
+    const raw = JSON.parse(fs.readFileSync(DIVIDEND_CACHE_FILE, 'utf8'));
+    const TTL_7D = 7 * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const dividends = {};
+    for (const [symbol, entry] of Object.entries(raw)) {
+      if (now - entry.fetchedAt < TTL_7D && entry.data) {
+        const yield_ = entry.data.dividendYieldTTM ?? entry.data.dividendYield ?? null;
+        if (yield_ !== null && yield_ !== undefined) {
+          dividends[symbol] = yield_;
+        }
+      }
+    }
+    res.json({ dividends });
+  } catch (err) {
+    console.error('Error reading dividend cache:', err.message);
+    res.json({ dividends: {} });
+  }
+});
+
 router.get('/:portfolioId', autoReprocessMiddleware, async (req, res) => {
   const { portfolioId } = req.params;
   
@@ -1561,18 +1519,16 @@ router.get('/:portfolioId', autoReprocessMiddleware, async (req, res) => {
       return res.status(500).json({ error: 'Invalid portfolio data structure' });
     }
 
-    console.log('🔄 Starting price fetching for', portfolio.holdings.length, 'holdings...');
-    
-    // Step 1: Proactively cache stock prices from holdings (refresh cache if needed)
-    console.log('📊 Step 1: Proactive stock price caching...');
-    try {
-      await cacheStockPricesFromHoldings(portfolio.holdings);
-      console.log('✅ Cache refresh completed');
-    } catch (cacheError) {
-      console.warn('⚠️ Stock price caching failed, continuing with existing cache:', cacheError.message);
-    }
-    
-    // Step 2: Process holdings with cached/live data
+    console.log('🔄 Serving portfolio from cache for', portfolio.holdings.length, 'holdings...');
+
+    // Step 1: Kick off a deduplicated background price refresh. The response
+    // is served from the cache immediately - requests never wait on Yahoo.
+    triggerBackgroundPriceRefresh(portfolio.holdings);
+
+    // Spot rate used only when a cached entry predates exchangeRate tracking
+    const spotRateForDisplay = await getUSDtoCADRate();
+
+    // Step 2: Process holdings with cached data
     let holdingsWithPrices;
     try {
       console.log('📊 Step 2: Processing holdings with price data...');
@@ -1582,7 +1538,7 @@ router.get('/:portfolioId', autoReprocessMiddleware, async (req, res) => {
             console.warn('Invalid holding object:', holding);
             return null;
           }
-          
+
           const cachedData = holdingsCache && holdingsCache.get ? holdingsCache.get(holding.symbol) : null;
           if (cachedData &&
               typeof cachedData === 'object' &&
@@ -1590,7 +1546,7 @@ router.get('/:portfolioId', autoReprocessMiddleware, async (req, res) => {
               cachedData.cadPrice !== null &&
               !isNaN(cachedData.cadPrice)) {
             const cadPrice = Number(cachedData.cadPrice) || 0;
-            const exchangeRate = Number(cachedData.exchangeRate) || 1.35;
+            const exchangeRate = Number(cachedData.exchangeRate) || spotRateForDisplay;
 
             // Convert USD holdings to CAD for calculations
             const totalInvestedCAD = holding.currency === 'USD' ? (Number(holding.totalInvested) || 0) * exchangeRate : (Number(holding.totalInvested) || 0);
@@ -1619,51 +1575,14 @@ router.get('/:portfolioId', autoReprocessMiddleware, async (req, res) => {
               totalPnLPercent: totalPnLPercent,
               usdPrice: Number(cachedData.usdPrice) || 0,
               exchangeRate: exchangeRate,
-              cacheUsed: true
+              cacheUsed: true,
+              priceStale: holdingsCache.isStale(holding.symbol),
+              priceAsOf: cachedData.fetchedAt || null
             };
           }
 
-          // Use fallback prices only for crypto, not for stocks
-          let fallbackPrice = null;
-          let companyName = holding.symbol;
-
-          if (holding.type === 'c') {
-            fallbackPrice = getCryptoFallbackPrice(holding.symbol);
-            companyName = getCryptoName(holding.symbol);
-
-            if (fallbackPrice) {
-              const exchangeRate = 1.35; // fallback exchange rate
-              const cadPrice = fallbackPrice * exchangeRate;
-
-              // Convert USD holdings to CAD for calculations
-              const totalInvestedCAD = holding.currency === 'USD' ? (Number(holding.totalInvested) || 0) * exchangeRate : (Number(holding.totalInvested) || 0);
-              const totalAmountInvestedCAD = holding.currency === 'USD' ? (Number(holding.totalAmountInvested) || Number(holding.totalInvested) || 0) * exchangeRate : (Number(holding.totalAmountInvested) || Number(holding.totalInvested) || 0);
-              const realizedPnLCAD = holding.currency === 'USD' ? (Number(holding.realizedPnL) || 0) * exchangeRate : (Number(holding.realizedPnL) || 0);
-
-              const currentValue = cadPrice * (holding.quantity || 0);
-              const unrealizedPnL = currentValue - totalInvestedCAD;
-              const totalPnL = unrealizedPnL + realizedPnLCAD;
-              const amountSoldCAD3 = holding.currency === 'USD' ? (Number(holding.amountSold) || 0) * exchangeRate : (Number(holding.amountSold) || 0);
-              const netInvestedCAD3 = totalAmountInvestedCAD - amountSoldCAD3;
-              const pnlDenominator3 = (totalPnL >= 0 && netInvestedCAD3 > 0) ? netInvestedCAD3 : totalAmountInvestedCAD;
-              const totalPnLPercent = pnlDenominator3 > 0 ? (totalPnL / pnlDenominator3) * 100 : 0;
-
-              return {
-                ...holding,
-                companyName: companyName,
-                currentPrice: cadPrice,
-                currentValue: currentValue,
-                unrealizedPnL: unrealizedPnL,
-                totalPnL: totalPnL,
-                totalPnLPercent: totalPnLPercent,
-                usdPrice: fallbackPrice,
-                exchangeRate: exchangeRate,
-                cacheUsed: false,
-                fallbackUsed: true
-              };
-            }
-          }
-
+          // No cached price - never fabricate one. Null values make missing
+          // data visible instead of quietly repricing the portfolio.
           // Return holding with null values if no data available
           return {
             ...holding,
@@ -1790,6 +1709,9 @@ router.get('/:portfolioId/cached', async (req, res) => {
       return res.status(500).json({ error: 'Invalid portfolio data structure' });
     }
 
+    // Spot rate used only when a cached entry predates exchangeRate tracking
+    const spotRate = await getUSDtoCADRate();
+
     // Return portfolio data merged with current cached holdings prices (no fresh API calls)
     const holdingsWithCachedPrices = portfolio.holdings.map(holding => {
       const symbol = holding.symbol;
@@ -1807,7 +1729,7 @@ router.get('/:portfolioId/cached', async (req, res) => {
       if (cachedHolding) {
         // Calculate current values using cached prices
         const currentPrice = cachedHolding.cadPrice || cachedHolding.price || null;
-        const exchangeRate = cachedHolding.exchangeRate || 1.35;
+        const exchangeRate = cachedHolding.exchangeRate || spotRate;
 
         // Convert USD holdings to CAD for calculations
         const totalInvestedCAD = holding.currency === 'USD' ? (Number(holding.totalInvested) || 0) * exchangeRate : (Number(holding.totalInvested) || 0);
@@ -1839,7 +1761,7 @@ router.get('/:portfolioId/cached', async (req, res) => {
       } else {
         // No cached data available
         // Convert USD holdings to CAD for calculations
-        const exchangeRate = 1.35;
+        const exchangeRate = spotRate;
         const totalInvestedCAD = holding.currency === 'USD' ? (Number(holding.totalInvested) || 0) * exchangeRate : (Number(holding.totalInvested) || 0);
         const realizedPnLCAD = holding.currency === 'USD' ? (Number(holding.realizedPnL) || 0) * exchangeRate : (Number(holding.realizedPnL) || 0);
 
@@ -2067,6 +1989,16 @@ function checkFileModifications() {
 }
 
 // Helper function to proactively cache ALL asset prices from portfolio holdings
+// Fire-and-forget price refresh. Concurrent GETs share one in-flight refresh
+// instead of each paying for (or duplicating) the Yahoo round-trips.
+function triggerBackgroundPriceRefresh(holdings, options = {}) {
+  return deduplicateRequest('background-price-refresh', () =>
+    cacheStockPricesFromHoldings(holdings, options)
+  ).catch(error => {
+    console.warn('⚠️ Background price refresh failed:', error.message);
+  });
+}
+
 async function cacheStockPricesFromHoldings(holdings, options = {}) {
   if (!holdings || !Array.isArray(holdings)) {
     console.log('📊 No holdings provided for price caching');
@@ -2121,6 +2053,8 @@ async function cacheStockPricesFromHoldings(holdings, options = {}) {
   for (let i = 0; i < allHoldings.length; i += batchSize) {
     const batch = allHoldings.slice(i, i + batchSize);
 
+    // Each mapper resolves to true when it actually hit the API, so the
+    // inter-batch rate-limit delay only applies after real fetches
     const batchPromises = batch.map(async (holding) => {
       try {
         const rawSymbol = holding.symbol;
@@ -2132,7 +2066,7 @@ async function cacheStockPricesFromHoldings(holdings, options = {}) {
           const fifteenMinutes = 15 * 60 * 1000;
           if (cacheAge < fifteenMinutes) {
             console.log(`⏰ Skipping API call for ${rawSymbol} - cache is very recent (${Math.round(cacheAge / 1000 / 60)} min old)`);
-            return; // Skip API call but cache data is available for portfolio summary
+            return false; // Skip API call but cache data is available for portfolio summary
           }
         }
 
@@ -2230,18 +2164,21 @@ async function cacheStockPricesFromHoldings(holdings, options = {}) {
             console.warn(`⚠️ Invalid response format for ${rawSymbol}`);
           }
         }
+        return true; // An API call was made (regardless of outcome)
       } catch (error) {
         console.warn(`❌ Failed to cache price for ${holding.symbol}: ${error.message}`);
+        return true;
       }
     });
 
     // Wait for current batch to complete before processing next batch
-    await Promise.all(batchPromises);
+    const batchResults = await Promise.all(batchPromises);
 
-    // Longer delay between batches to avoid Yahoo Finance rate limits
-    if (i + batchSize < allHoldings.length) {
-      await new Promise(resolve => setTimeout(resolve, 5000)); // Increased from 1000ms to 5000ms
+    // Delay between batches to avoid Yahoo Finance rate limits - but only
+    // when the batch actually called the API (fully-cached runs finish in ms)
+    if (i + batchSize < allHoldings.length && batchResults.some(Boolean)) {
       console.log(`⏳ Waiting 5 seconds before next batch to avoid rate limits...`);
+      await new Promise(resolve => setTimeout(resolve, 5000));
     }
   }
 
@@ -2516,33 +2453,23 @@ async function getCurrentPrices(holdings) {
       } catch (apiError) {
         console.warn(`❌ API fetch failed for ${holding.symbol}: ${apiError.message}`);
         
-        // Fall back to cached data if API fails
+        // Fall back to the last cached price if the API fails - never a
+        // hardcoded constant. The staleness flag tells the client the price
+        // may be out of date.
         const cachedData = holdingsCache.get(holding.symbol);
         if (cachedData) {
-          console.log(`🔄 Using cached data as fallback for ${holding.symbol}`);
+          const priceAge = cachedData.fetchedAt
+            ? Math.round((Date.now() - new Date(cachedData.fetchedAt).getTime()) / 60000)
+            : null;
+          console.log(`🔄 Using cached data as fallback for ${holding.symbol}${priceAge !== null ? ` (${priceAge} min old)` : ''}`);
           currentPrice = cachedData.usdPrice || 0;
           companyName = cachedData.companyName || holding.symbol;
-          exchangeRate = cachedData.exchangeRate || 1.35;
+          exchangeRate = cachedData.exchangeRate || usdToCadRate;
           cadPrice = cachedData.cadPrice || 0;
           usdPrice = cachedData.usdPrice || 0;
           cacheUsed = true;
         } else {
-          // For crypto, still use hardcoded fallback if no cache
-          if (holding.type === 'c') {
-            currentPrice = getCryptoFallbackPrice(holding.symbol);
-            companyName = getCryptoName(holding.symbol);
-            
-            if (currentPrice) {
-              console.log(`🔄 Using hardcoded fallback price for ${holding.symbol}: $${currentPrice} USD`);
-              exchangeRate = 1.35; // fallback exchange rate
-              cadPrice = currentPrice * exchangeRate;
-              usdPrice = currentPrice;
-            }
-          }
-          // For stocks, don't use hardcoded fallback - only use cache or API data
-          else if (holding.type === 's') {
-            console.log(`❌ No cached or API data available for stock ${holding.symbol}, skipping price calculation`);
-          }
+          console.log(`❌ No cached or API data available for ${holding.symbol}, leaving price null`);
         }
       }
       
@@ -2574,7 +2501,9 @@ async function getCurrentPrices(holdings) {
         totalPnLPercent: totalPnLPercent,
         usdPrice: usdPrice, // Keep USD price for reference
         exchangeRate: usdToCadRate, // Store exchange rate for transparency
-        cacheUsed: cacheUsed // Flag to indicate if cache was used
+        cacheUsed: cacheUsed, // Flag to indicate if cache was used
+        priceStale: cacheUsed ? holdingsCache.isStale(holding.symbol) : false,
+        priceAsOf: cacheUsed ? (cachedData?.fetchedAt || null) : new Date().toISOString()
       });
     } catch (error) {
       console.error(`Critical error processing holding ${holding?.symbol}:`, error);
@@ -2609,43 +2538,6 @@ function getCoinGeckoId(symbol) {
     'DOGE': 'dogecoin'
   };
   return coinGeckoIds[symbol] || symbol.toLowerCase();
-}
-
-// Helper function to get crypto fallback prices
-function getCryptoFallbackPrice(symbol) {
-  const fallbackPrices = {
-    'DOGE': 0.08,
-    'BTC': 45000,
-    'ETH': 3200,
-    'ADA': 0.60,
-    'SOL': 100
-  };
-  return fallbackPrices[symbol] || null;
-}
-
-// Helper function to get stock fallback prices
-function getStockFallbackPrice(symbol) {
-  const fallbackPrices = {
-    'AAPL': 150.00,
-    'GOOGL': 2800.00,
-    'MSFT': 330.00,
-    'TSLA': 200.00,
-    'AMZN': 3200.00,
-    'META': 320.00,
-    'NVDA': 450.00,
-    'NFLX': 400.00,
-    'AMD': 110.00,
-    'INTC': 45.00,
-    'SPY': 450.00,
-    'QQQ': 380.00,
-    'VTI': 220.00,
-    'RIVN': 12.00,
-    'VOO': 400.00,
-    'TSM': 120.00,
-    'ACHR': 8.00,
-    'MSTR': 350.00
-  };
-  return fallbackPrices[symbol] || null;
 }
 
 // Helper function to get stock names
@@ -5320,32 +5212,6 @@ async function calculateAccountPlacements(trades, positions) {
 // Returns dividend yields for all symbols that have been cached by the
 // rebalancing-recommendations fundamentals fetcher (dividend-cache.json).
 // Cached locally — no API calls here; zero latency.
-const DIVIDEND_CACHE_FILE = path.join(__dirname, '../data/cache/dividend-cache.json');
-
-router.get('/dividends', (req, res) => {
-  try {
-    if (!fs.existsSync(DIVIDEND_CACHE_FILE)) {
-      return res.json({ dividends: {} });
-    }
-    const raw = JSON.parse(fs.readFileSync(DIVIDEND_CACHE_FILE, 'utf8'));
-    const TTL_7D = 7 * 24 * 60 * 60 * 1000;
-    const now = Date.now();
-    const dividends = {};
-    for (const [symbol, entry] of Object.entries(raw)) {
-      if (now - entry.fetchedAt < TTL_7D && entry.data) {
-        const yield_ = entry.data.dividendYieldTTM ?? entry.data.dividendYield ?? null;
-        if (yield_ !== null && yield_ !== undefined) {
-          dividends[symbol] = yield_;
-        }
-      }
-    }
-    res.json({ dividends });
-  } catch (err) {
-    console.error('Error reading dividend cache:', err.message);
-    res.json({ dividends: {} });
-  }
-});
-
 module.exports = router;
 
 // Export the cache function for startup initialization
