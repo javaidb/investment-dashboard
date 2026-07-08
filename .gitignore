@@ -78,6 +78,9 @@ uploads/
 server/data/cache/
 *.cache
 
+# Questrade API tokens and synced personal trade data
+server/data/questrade/
+
 # Icons directory - ignore everything except gnrc.png
 server/data/icons/*
 !server/data/icons/gnrc.png
@@ -88,3 +91,7 @@ test-scripts/
 # Temporary portfolio data files
 portfolio-temp.json
 *-temp.json
+
+# Personal financial data (use *.example.ts as template)
+client/src/data/tfsa-personal.ts
+client/src/data/rrsp-personal.ts
