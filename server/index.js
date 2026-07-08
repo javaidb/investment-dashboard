@@ -29,6 +29,7 @@ const earningsRoutes = require('./routes/earnings');
 const marketRoutes = require('./routes/market');
 const analystRoutes = require('./routes/analyst');
 const researchRoutes = require('./routes/research');
+const questradeRoutes = require('./routes/questrade');
 
 // Import cache for startup initialization
 const holdingsCache = require('./cache');
@@ -113,6 +114,7 @@ app.use('/api/earnings', earningsRoutes);
 app.use('/api/market', marketRoutes);
 app.use('/api/analyst', analystRoutes);
 app.use('/api/research', researchRoutes);
+app.use('/api/questrade', questradeRoutes);
 
 // Watchlist endpoint - expose all tracked symbols (active, inactive, custom)
 app.get('/api/watchlist', (req, res) => {
@@ -361,8 +363,17 @@ async function recalculateDefaultTargets() {
   }
 }
 
+// Stock markets are closed evenings (after 5pm), overnight (before 8am), and weekends.
+// Yahoo prices for stocks don't change during those windows, so background refreshes
+// only need to hit crypto (which trades 24/7). Uses server local time.
+function isStockMarketWindowClosed(now = new Date()) {
+  const day = now.getDay();
+  const hour = now.getHours();
+  return day === 0 || day === 6 || hour < 8 || hour > 17;
+}
+
 // Automatic cache refresh function
-async function refreshCacheBackground() {
+async function refreshCacheBackground(options = {}) {
   try {
     console.log('🔄 Background cache refresh starting...');
 
@@ -388,7 +399,7 @@ async function refreshCacheBackground() {
 
         if (mostRecentPortfolio.holdings && Array.isArray(mostRecentPortfolio.holdings)) {
           const { cacheStockPricesFromHoldings } = require('./routes/portfolio');
-          await cacheStockPricesFromHoldings(mostRecentPortfolio.holdings);
+          await cacheStockPricesFromHoldings(mostRecentPortfolio.holdings, options);
 
           const stats = holdingsCache.getStats();
           console.log(`✅ Background cache refresh completed: ${stats.totalEntries} entries updated`);
@@ -411,11 +422,19 @@ app.listen(PORT, async () => {
   // Schedule automatic cache refresh every hour
   // Cron expression: '0 * * * *' = At minute 0 of every hour (e.g., 9:00, 10:00, 11:00)
   cron.schedule('0 * * * *', () => {
-    console.log('⏰ Hourly cache refresh triggered by scheduler');
-    refreshCacheBackground();
+    const skipStocks = isStockMarketWindowClosed();
+    console.log(`⏰ Hourly cache refresh triggered by scheduler${skipStocks ? ' (market closed - crypto only)' : ''}`);
+    refreshCacheBackground({ skipStocks });
   });
 
   console.log('⏰ Scheduled automatic cache refresh every hour');
+
+  // Daily Questrade sync after market close (weekdays 6pm local).
+  // No-ops unless a Questrade refresh token has been configured.
+  cron.schedule('0 18 * * 1-5', () => {
+    questradeRoutes.runScheduledSync();
+  });
+  console.log('⏰ Scheduled daily Questrade sync (weekdays 6pm, when connected)');
 });
 
 module.exports = app; 
