@@ -41,7 +41,12 @@ const path = require('path');
  */
 class HistoricalDataCache {
   constructor() {
-    this.cacheFile = path.join(__dirname, 'data', 'cache', 'historical-cache.json');
+    // One compact JSON file per symbol. The previous single-file store grew
+    // past 100MB and was fully rewritten (pretty-printed, synchronously) on
+    // every update; per-symbol files make each write proportional to one
+    // symbol's history instead of the whole dataset.
+    this.cacheDir = path.join(__dirname, 'data', 'cache', 'historical');
+    this.legacyCacheFile = path.join(__dirname, 'data', 'cache', 'historical-cache.json');
     this.cache = new Map(); // Structure: symbol -> {lastModified, data: []}
     this.ensureCacheDirectory();
     this.loadCache();
@@ -50,41 +55,89 @@ class HistoricalDataCache {
   // Ensure cache directory exists
   ensureCacheDirectory() {
     try {
-      const cacheDir = path.dirname(this.cacheFile);
-      if (!fs.existsSync(cacheDir)) {
-        fs.mkdirSync(cacheDir, { recursive: true });
-        console.log(`📁 Created historical cache directory: ${cacheDir}`);
+      if (!fs.existsSync(this.cacheDir)) {
+        fs.mkdirSync(this.cacheDir, { recursive: true });
+        console.log(`📁 Created historical cache directory: ${this.cacheDir}`);
       }
     } catch (error) {
       console.warn('⚠️ Could not create historical cache directory:', error.message);
     }
   }
 
-  // Load cache from file on startup
-  loadCache() {
+  // Filesystem-safe filename for a symbol (e.g. BTC-USD.json, XEQT.TO.json)
+  fileForSymbol(symbol) {
+    const safe = symbol.replace(/[^A-Za-z0-9._=-]/g, '_');
+    return path.join(this.cacheDir, `${safe}.json`);
+  }
+
+  // One-time migration from the legacy monolithic JSON file. The original is
+  // renamed (not deleted) so historical data is never lost; delete the
+  // .migrated-backup file manually once satisfied.
+  migrateLegacyCacheIfNeeded() {
     try {
-      if (fs.existsSync(this.cacheFile)) {
-        const data = fs.readFileSync(this.cacheFile, 'utf8');
-        const cacheData = JSON.parse(data);
-        this.cache = new Map(Object.entries(cacheData));
-        console.log(`📦 Loaded ${this.cache.size} historical cache entries from file`);
-      } else {
-        console.log('📦 No historical cache file found, starting with empty cache');
+      if (!fs.existsSync(this.legacyCacheFile)) return;
+
+      const existing = fs.readdirSync(this.cacheDir).filter(f => f.endsWith('.json'));
+      if (existing.length > 0) {
+        console.warn(`⚠️ Legacy historical-cache.json still present but per-symbol cache already has ${existing.length} files - skipping migration (delete or move the legacy file to silence this)`);
+        return;
       }
+
+      console.log('🚚 Migrating legacy historical-cache.json to per-symbol files...');
+      const started = Date.now();
+      const cacheData = JSON.parse(fs.readFileSync(this.legacyCacheFile, 'utf8'));
+      let migrated = 0;
+      for (const [symbol, entry] of Object.entries(cacheData)) {
+        this.writeSymbolFile(symbol, entry);
+        migrated++;
+      }
+      const backupFile = `${this.legacyCacheFile}.migrated-backup`;
+      fs.renameSync(this.legacyCacheFile, backupFile);
+      console.log(`✅ Migrated ${migrated} symbols to ${this.cacheDir} in ${Date.now() - started}ms (legacy file kept as ${path.basename(backupFile)})`);
+    } catch (error) {
+      console.error('❌ Legacy historical cache migration failed:', error.message);
+    }
+  }
+
+  // Load cache from per-symbol files on startup
+  loadCache() {
+    this.migrateLegacyCacheIfNeeded();
+    try {
+      const files = fs.readdirSync(this.cacheDir).filter(f => f.endsWith('.json'));
+      for (const file of files) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(this.cacheDir, file), 'utf8'));
+          const symbol = parsed.symbol || path.basename(file, '.json');
+          const { symbol: _ignored, ...entry } = parsed;
+          this.cache.set(symbol, entry);
+        } catch (fileError) {
+          console.warn(`⚠️ Skipping unreadable historical cache file ${file}:`, fileError.message);
+        }
+      }
+      console.log(`📦 Loaded ${this.cache.size} historical cache entries from ${this.cacheDir}`);
     } catch (error) {
       console.warn('⚠️ Could not load historical cache:', error.message);
       this.cache = new Map();
     }
   }
 
-  // Save cache to file
-  saveCache() {
+  // Persist a single symbol's entry (compact JSON, atomic via temp + rename)
+  writeSymbolFile(symbol, entry) {
+    const file = this.fileForSymbol(symbol);
+    const tmpFile = `${file}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify({ symbol, ...entry }));
+    fs.renameSync(tmpFile, file);
+  }
+
+  // Save one symbol to its own file - never rewrites the whole dataset
+  saveSymbol(symbol) {
     try {
       this.ensureCacheDirectory();
-      const cacheData = Object.fromEntries(this.cache);
-      fs.writeFileSync(this.cacheFile, JSON.stringify(cacheData, null, 2));
+      const entry = this.cache.get(symbol);
+      if (!entry) return;
+      this.writeSymbolFile(symbol, entry);
     } catch (error) {
-      console.error('❌ Could not save historical cache:', error.message);
+      console.error(`❌ Could not save historical cache for ${symbol}:`, error.message);
     }
   }
 
@@ -287,8 +340,8 @@ class HistoricalDataCache {
     }
 
     this.cache.set(symbol, cacheEntry);
-    this.saveCache();
-    
+    this.saveSymbol(symbol);
+
     const dataPoints = cacheEntry.data.length;
     const assetName = metadata?.longName ? ` (${metadata.longName})` : '';
     const spanInfo = dateMetadata.dateSpanDays > 0 ? ` (${dateMetadata.dateSpanDays} days span)` : '';
@@ -335,8 +388,8 @@ class HistoricalDataCache {
     }
 
     this.cache.set(symbol, cacheEntry);
-    this.saveCache();
-    
+    this.saveSymbol(symbol);
+
     const spanInfo = dateMetadata.dateSpanDays > 0 ? ` (${dateMetadata.dateSpanDays} days span)` : '';
     console.log(`💾 Updated cache for ${symbol}: ${combinedData.length} total data points${spanInfo}`);
   }
@@ -361,8 +414,14 @@ class HistoricalDataCache {
   clearAll() {
     const count = this.cache.size;
     console.warn(`🚨 WARNING: About to delete ALL ${count} historical cache entries - this is PERMANENT!`);
+    for (const symbol of this.cache.keys()) {
+      try {
+        fs.unlinkSync(this.fileForSymbol(symbol));
+      } catch (error) {
+        console.warn(`⚠️ Could not delete cache file for ${symbol}:`, error.message);
+      }
+    }
     this.cache.clear();
-    this.saveCache();
     console.log(`🧹 Manually cleared ${count} historical cache entries`);
     return count;
   }
@@ -371,7 +430,9 @@ class HistoricalDataCache {
   getStats() {
     const stats = {
       totalSymbols: this.cache.size,
-      cacheFile: this.cacheFile,
+      cacheFile: this.cacheDir, // kept under the old key for API compatibility
+      cacheDir: this.cacheDir,
+      storage: 'per-symbol files',
       symbols: {},
       needsUpdateCount: 0,
       totalDataPoints: 0
