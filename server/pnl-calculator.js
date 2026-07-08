@@ -1,43 +1,6 @@
 const pnlCache = require('./pnl-cache');
 const historicalDataCache = require('./historical-cache');
-const axios = require('axios');
-
-// Currency conversion cache
-const currencyCache = new Map();
-const CURRENCY_CACHE_DURATION = 60 * 60 * 1000; // 1 hour
-
-// Helper function to get USD to CAD exchange rate
-async function getUSDtoCADRate() {
-  const cacheKey = 'usd_cad_rate';
-  const cached = currencyCache.get(cacheKey);
-
-  if (cached && Date.now() - cached.timestamp < CURRENCY_CACHE_DURATION) {
-    console.log(`✅ Using cached USD/CAD rate: ${cached.rate}`);
-    return cached.rate;
-  }
-
-  try {
-    console.log('🌐 Fetching USD/CAD exchange rate...');
-    const response = await axios.get('https://api.exchangerate-api.com/v4/latest/USD', {
-      timeout: 10000
-    });
-
-    const rate = response.data.rates.CAD;
-    console.log(`✅ Fetched USD/CAD rate: ${rate}`);
-
-    // Cache the rate
-    currencyCache.set(cacheKey, {
-      rate: rate,
-      timestamp: Date.now()
-    });
-
-    return rate;
-  } catch (error) {
-    console.warn('⚠️ Failed to fetch USD/CAD rate, using fallback rate of 1.35');
-    // Fallback rate (approximate USD/CAD rate)
-    return 1.35;
-  }
-}
+const { getDailyRates, needsUsdToCadConversion } = require('./utils/currency');
 
 /**
  * PnLCalculator - Calculate daily P&L for portfolio assets
@@ -80,36 +43,35 @@ class PnLCalculator {
       return [];
     }
 
-    // Determine if we need to convert USD prices to CAD
-    // Historical prices for US stocks and crypto are in USD, but trades are stored in CAD
-    // US stocks: symbols without .TO suffix
-    // Canadian stocks: symbols with .TO suffix
-    // Crypto: all in USD
-    const isCanadianStock = symbol.endsWith('.TO');
-    const isCrypto = assetInfo.type === 'c';
-    const isUSStock = assetInfo.type === 's' && !isCanadianStock;
+    // Historical closes are quoted in the listing currency: USD for US stocks
+    // and crypto, CAD for Canadian listings (.TO/.V/.CN). Trades may be in
+    // either currency (trade.currency).
+    const needsCurrencyConversion = needsUsdToCadConversion(symbol, assetInfo.type);
+    const hasUsdTrades = sortedTrades.some(t => t.currency === 'USD');
 
-    // Historical prices are in USD for: US stocks and crypto
-    // Historical prices are in CAD for: Canadian stocks (.TO)
-    const historicalCurrency = (isUSStock || isCrypto) ? 'USD' : 'CAD';
-    const needsCurrencyConversion = historicalCurrency === 'USD';
-
-    // Get current USD to CAD exchange rate
-    let USD_TO_CAD_RATE = 1.35; // Default fallback
-    if (needsCurrencyConversion) {
-      USD_TO_CAD_RATE = await getUSDtoCADRate();
+    // Per-date USD→CAD rates so each historical day is valued at that day's
+    // rate, not today's (today's rate would distort the whole history).
+    let fxRates = null;
+    if (needsCurrencyConversion || hasUsdTrades) {
+      fxRates = await getDailyRates(firstPurchaseDate);
       const assetTypeLabel = assetInfo.type === 'c' ? 'crypto' : 'stock';
-      console.log(`💱 ${symbol} (${assetTypeLabel}) prices in historical cache are USD, converting to CAD (rate: ${USD_TO_CAD_RATE})`);
+      console.log(`💱 ${symbol} (${assetTypeLabel}) converting USD to CAD with per-date rates`);
     }
 
-    // Create a map of dates to closing prices for fast lookup
+    // Create a map of dates to closing prices (in CAD) for fast lookup
     const priceMap = new Map();
     historicalData.data.forEach(dataPoint => {
       const dateStr = new Date(dataPoint.date).toISOString().split('T')[0];
-      // Convert USD prices to CAD if needed
-      const closePrice = needsCurrencyConversion ? dataPoint.close * USD_TO_CAD_RATE : dataPoint.close;
+      const closePrice = needsCurrencyConversion ? dataPoint.close * fxRates.get(dateStr) : dataPoint.close;
       priceMap.set(dateStr, closePrice);
     });
+
+    // Convert a trade amount to CAD at the trade date's rate
+    const tradeAmountCAD = (trade) => {
+      if (trade.currency !== 'USD') return trade.total;
+      const tradeDateStr = new Date(trade.date).toISOString().split('T')[0];
+      return trade.total * fxRates.get(tradeDateStr);
+    };
 
     // Get all trading days from first purchase to today
     // Pass asset type so crypto can include weekends
@@ -146,30 +108,25 @@ class PnLCalculator {
         timestamp: new Date(trade.date).getTime(), // Keep timestamp for sorting
         price: trade.price,
         total: trade.total,
+        totalCAD: tradeAmountCAD(trade), // Converted at the trade date's FX rate
         time: trade.date
       });
     });
 
-
-    // Get USD to CAD exchange rate for currency conversion
-    const usdToCadRate = await getUSDtoCADRate();
-
     // Calculate average price from ALL buys (matches breakdown tab method)
     // This average is fixed and used for all cost basis calculations
-    // IMPORTANT: Convert all USD trades to CAD first (matches breakdown tab logic)
+    // USD trades are converted to CAD at each trade date's rate
     let totalBuyAmount = 0;
     let totalBuyShares = 0;
     sortedTrades.forEach(trade => {
       if (trade.action === 'buy') {
-        // Convert USD trades to CAD (same as breakdown tab in portfolio.js:2036)
-        const tradeTotalCAD = trade.currency === 'USD' ? trade.total * usdToCadRate : trade.total;
-        totalBuyAmount += tradeTotalCAD;
+        totalBuyAmount += tradeAmountCAD(trade);
         totalBuyShares += trade.quantity;
       }
     });
     const fixedAveragePrice = totalBuyShares > 0 ? totalBuyAmount / totalBuyShares : 0;
 
-    console.log(`📊 ${symbol} average cost: $${fixedAveragePrice.toFixed(2)} CAD (from all buys: $${totalBuyAmount.toFixed(2)} CAD / ${totalBuyShares.toFixed(8)} shares, exchange rate: ${usdToCadRate})`);
+    console.log(`📊 ${symbol} average cost: $${fixedAveragePrice.toFixed(2)} CAD (from all buys: $${totalBuyAmount.toFixed(2)} CAD / ${totalBuyShares.toFixed(8)} shares)`);
 
     // Calculate daily PnL records using AVERAGE COST BASIS (equity method per spec)
     // Using the breakdown tab approach: fixed average from all buys, RIC = Units × Avg
@@ -222,20 +179,8 @@ class PnLCalculator {
       for (const transaction of dayTransactions) {
         if (transaction.action === 'buy') {
           const quantity = transaction.quantity;
-          // Convert USD to CAD for consistency (matches breakdown tab)
-          const amount = transaction.total; // Already in the trade's currency
-          // Note: transaction.total in the transactionMap is already the original trade.total
-          // We need to check the original trade's currency
-          // Since we don't have currency in transaction object, we need to look at original trades
-          // For now, assume transactions inherit currency from original trades stored in sortedTrades
-          const originalTrade = sortedTrades.find(t =>
-            t.date === transaction.time &&
-            t.action === transaction.action &&
-            t.quantity === transaction.quantity
-          );
-          const amountCAD = originalTrade && originalTrade.currency === 'USD'
-            ? amount * usdToCadRate
-            : amount;
+          // Pre-converted to CAD at the trade date's FX rate
+          const amountCAD = transaction.totalCAD;
 
           // Per spec & breakdown tab: Buy Transaction Rules
           // Units += Units_Bought
@@ -249,16 +194,8 @@ class PnLCalculator {
 
         } else if (transaction.action === 'sell') {
           const quantity = transaction.quantity;
-          // Convert USD to CAD for consistency (matches breakdown tab)
-          const saleProceeds = transaction.total;
-          const originalTrade = sortedTrades.find(t =>
-            t.date === transaction.time &&
-            t.action === transaction.action &&
-            t.quantity === transaction.quantity
-          );
-          const saleProceedsCAD = originalTrade && originalTrade.currency === 'USD'
-            ? saleProceeds * usdToCadRate
-            : saleProceeds;
+          // Pre-converted to CAD at the trade date's FX rate
+          const saleProceedsCAD = transaction.totalCAD;
 
           // Calculate average price at time of sale for rolling cost basis
           const avgPriceAtSale = totalShares > 0 ? rollingCostBasis / totalShares : 0;
