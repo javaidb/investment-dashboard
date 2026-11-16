@@ -50,7 +50,24 @@ interface Trade {
   type: 's' | 'c';
   currency: string;
   folder?: string;
+  // Annotations from /api/pnl/symbol/:symbol/trades (all amounts in CAD at
+  // the trade date's FX rate)
+  totalCAD?: number;
+  realizedPnL?: number | null;        // Booked by this sell (null for buys)
+  realizedPnLPercent?: number | null; // Against the cost of the shares sold
+  cumulativeRealizedPnL?: number;     // Running realized total across sells
+  epochAvgCost?: number;              // Cost basis per share used for this sell
+  avgCostAfter?: number;              // Rolling average cost per share after this trade
+  sharesAfter?: number;
 }
+
+// Trades table column explanations (all amounts CAD at the trade date's rate)
+const columnTooltips: Record<string, string> = {
+  'Price': 'Price per share paid or received, converted to CAD at the trade date',
+  'Avg Cost': 'Rolling average cost per share held after this trade. Buys move it; sells remove shares at the current average, so it is unchanged by a sell',
+  'Realized P&L': 'Profit booked by this sell: proceeds minus the cost of the shares sold, valued at the average cost of every buy in the current holding period (matches the breakdown tab)',
+  'Total Realized': 'Running total of realized P&L across all sells up to and including this trade'
+};
 
 const PortfolioPnLTracker: React.FC<PortfolioPnLTrackerProps> = ({ portfolioId }) => {
   const [summary, setSummary] = useState<PortfolioSummary | null>(null);
@@ -74,13 +91,12 @@ const PortfolioPnLTracker: React.FC<PortfolioPnLTrackerProps> = ({ portfolioId }
 
   const fetchTradesForSymbol = async (symbol: string) => {
     try {
-      // Fetch from cached portfolio endpoint
-      const response = await fetch(`/api/portfolio/${portfolioId}/cached`);
-      const portfolio = await response.json();
+      // Trades come back annotated with the realized P&L each sell booked
+      const response = await fetch(`/api/pnl/symbol/${encodeURIComponent(symbol)}/trades?portfolioId=${encodeURIComponent(portfolioId)}`);
+      const data = await response.json();
 
-      if (portfolio && portfolio.trades) {
-        const symbolTrades = portfolio.trades
-          .filter((t: Trade) => t.symbol === symbol)
+      if (data && data.success && data.trades) {
+        const symbolTrades = [...data.trades]
           .sort((a: Trade, b: Trade) => new Date(b.date).getTime() - new Date(a.date).getTime()); // Most recent first
         setSelectedSymbolTrades(symbolTrades);
       } else {
@@ -234,6 +250,16 @@ const PortfolioPnLTracker: React.FC<PortfolioPnLTrackerProps> = ({ portfolioId }
       currency: 'CAD',
       minimumFractionDigits: 0,
       maximumFractionDigits: 0
+    }).format(value);
+  };
+
+  // Per-share amounts need cents; formatCurrency rounds to whole dollars
+  const formatPrice = (value: number): string => {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: 'CAD',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: value < 1 ? 4 : 2
     }).format(value);
   };
 
@@ -552,6 +578,20 @@ const PortfolioPnLTracker: React.FC<PortfolioPnLTrackerProps> = ({ portfolioId }
                     </h2>
                     <p style={{ fontSize: '11px', color: '#4a5568', fontFamily: "'IBM Plex Mono', monospace" }}>
                       {selectedSymbolTrades.length} transactions
+                      {(() => {
+                        // Rows are most-recent-first, so the newest sell carries the running total
+                        const latestSell = selectedSymbolTrades.find(t => t.realizedPnL != null);
+                        if (!latestSell) return null;
+                        const total = latestSell.cumulativeRealizedPnL ?? 0;
+                        return (
+                          <>
+                            {' · '}
+                            <span style={{ color: total >= 0 ? '#34d399' : '#f87171', fontWeight: 700 }}>
+                              {formatCurrency(total)} realized
+                            </span>
+                          </>
+                        );
+                      })()}
                     </p>
                   </div>
                 </div>
@@ -559,8 +599,8 @@ const PortfolioPnLTracker: React.FC<PortfolioPnLTrackerProps> = ({ portfolioId }
                   <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                     <thead style={{ position: 'sticky', top: 0, zIndex: 10, background: '#10141c' }}>
                       <tr style={{ borderBottom: '1px solid #1e2535' }}>
-                        {['Date','Action','Source','Quantity','Running Total','Price','Total'].map((h, i) => (
-                          <th key={h} style={{ padding: '8px 12px', textAlign: i === 0 || i === 1 || i === 2 ? 'left' : 'right', fontSize: '10px', fontWeight: 700, color: '#4a5568', textTransform: 'uppercase' as const, fontFamily: "'IBM Plex Mono', monospace", letterSpacing: '0.08em', background: '#10141c', whiteSpace: 'nowrap' as const }}>{h}</th>
+                        {['Date','Action','Source','Quantity','Running Total','Price','Avg Cost','Total','Realized P&L','Total Realized'].map((h, i) => (
+                          <th key={h} title={columnTooltips[h]} style={{ padding: '8px 12px', textAlign: i === 0 || i === 1 || i === 2 ? 'left' : 'right', fontSize: '10px', fontWeight: 700, color: '#4a5568', textTransform: 'uppercase' as const, fontFamily: "'IBM Plex Mono', monospace", letterSpacing: '0.08em', background: '#10141c', whiteSpace: 'nowrap' as const }}>{h}</th>
                         ))}
                       </tr>
                     </thead>
@@ -571,6 +611,16 @@ const PortfolioPnLTracker: React.FC<PortfolioPnLTrackerProps> = ({ portfolioId }
                           const t = selectedSymbolTrades[i];
                           runningTotal += t.action === 'buy' ? t.quantity : -t.quantity;
                         }
+                        // Realized P&L booked by this sell, and the running
+                        // realized total as of this trade (both CAD, from the server)
+                        const realizedPnL = trade.realizedPnL ?? null;
+                        const cumulativeRealized = trade.cumulativeRealizedPnL ?? 0;
+                        // Rolling average cost per share after this trade (0 once fully sold out)
+                        const avgCostAfter = trade.avgCostAfter ?? 0;
+                        // Trade price in CAD at the trade date's rate
+                        const tradePriceCAD = trade.totalCAD != null && trade.quantity > 0
+                          ? trade.totalCAD / trade.quantity
+                          : trade.price;
                         return (
                           <tr key={index} style={{ borderBottom: index === selectedSymbolTrades.length - 1 ? 'none' : '1px solid #131720' }}>
                             <td style={{ padding: '9px 12px', fontSize: '11px', color: '#94a3b8', fontFamily: "'IBM Plex Mono', monospace" }}>
@@ -585,8 +635,28 @@ const PortfolioPnLTracker: React.FC<PortfolioPnLTrackerProps> = ({ portfolioId }
                             <td style={{ padding: '9px 12px' }}>{getSourceBadge(trade.folder)}</td>
                             <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', fontWeight: 700, color: '#cbd5e1', fontFamily: "'IBM Plex Mono', monospace" }}>{trade.quantity.toFixed(4)}</td>
                             <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', fontWeight: 700, color: runningTotal >= 0 ? '#34d399' : '#f87171', fontFamily: "'IBM Plex Mono', monospace" }}>{runningTotal.toFixed(4)}</td>
-                            <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', color: '#64748b', fontFamily: "'IBM Plex Mono', monospace" }}>{formatCurrency(trade.price)}</td>
-                            <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', fontWeight: 700, color: '#cbd5e1', fontFamily: "'IBM Plex Mono', monospace" }}>{formatCurrency(trade.total)}</td>
+                            <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', color: '#64748b', fontFamily: "'IBM Plex Mono', monospace" }}>{formatPrice(tradePriceCAD)}</td>
+                            <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', color: avgCostAfter ? '#94a3b8' : '#3a4354', fontFamily: "'IBM Plex Mono', monospace" }}>
+                              {avgCostAfter ? formatPrice(avgCostAfter) : '—'}
+                            </td>
+                            <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', fontWeight: 700, color: '#cbd5e1', fontFamily: "'IBM Plex Mono', monospace" }}>{formatCurrency(trade.totalCAD ?? trade.total)}</td>
+                            <td
+                              title={realizedPnL === null ? undefined : `Sold ${trade.quantity.toFixed(4)} @ ${formatPrice(tradePriceCAD)} against a cost basis of ${formatPrice(trade.epochAvgCost ?? 0)}/share (average of every buy in this holding period)`}
+                              style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', fontWeight: 700, color: realizedPnL === null ? '#3a4354' : realizedPnL >= 0 ? '#34d399' : '#f87171', fontFamily: "'IBM Plex Mono', monospace", whiteSpace: 'nowrap' as const }}>
+                              {realizedPnL === null ? '—' : (
+                                <>
+                                  {formatCurrency(realizedPnL)}
+                                  {trade.realizedPnLPercent != null && (
+                                    <span style={{ display: 'block', fontSize: '10px', fontWeight: 400, opacity: 0.8 }}>
+                                      {formatPercent(trade.realizedPnLPercent)}
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                            </td>
+                            <td style={{ padding: '9px 12px', textAlign: 'right', fontSize: '12px', fontWeight: 700, color: cumulativeRealized === 0 ? '#64748b' : cumulativeRealized > 0 ? '#34d399' : '#f87171', fontFamily: "'IBM Plex Mono', monospace" }}>
+                              {formatCurrency(cumulativeRealized)}
+                            </td>
                           </tr>
                         );
                       })}

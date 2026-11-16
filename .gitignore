@@ -2,6 +2,7 @@
 venv/
 env/
 ENV/
+__pycache__/
 
 # Node.js dependencies
 node_modules/
@@ -95,3 +96,12 @@ portfolio-temp.json
 # Personal financial data (use *.example.ts as template)
 client/src/data/tfsa-personal.ts
 client/src/data/rrsp-personal.ts
+
+# Personal recurring contributions (use recurring-investments.example.json as template)
+server/data/recurring-investments.json
+
+# Personal framework settings, price targets and rules, written by the app
+server/data/user-settings*.json*
+
+# Working notes that quote real positions and P&L
+PNL_CALCULATION_METHOD.md

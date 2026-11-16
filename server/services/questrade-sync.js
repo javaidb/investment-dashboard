@@ -114,7 +114,11 @@ async function sync(options = {}) {
   console.log(`🔄 Questrade sync: ${activeAccounts.length} active accounts` +
     (csvBoundary ? `, CSV coverage until ${csvBoundary.toISOString().slice(0, 10)}` : ''));
 
-  const summary = { accounts: [], activitiesFetched: 0, tradeRowsStored: 0 };
+  // tradeRowsStored counts every trade in the re-fetched window (the 7-day
+  // overlap re-delivers the same trades each sync); newTrades/removedTrades
+  // are the actual difference from what was stored, which is what decides
+  // whether the portfolio needs reprocessing.
+  const summary = { accounts: [], activitiesFetched: 0, tradeRowsStored: 0, newTrades: 0, removedTrades: 0 };
 
   for (const account of activeAccounts) {
     const accountKey = String(account.number);
@@ -157,25 +161,38 @@ async function sync(options = {}) {
     });
 
     // The fetch is authoritative for [start, now] - replace that window
-    store.rows = store.rows.filter(row =>
-      !(row._account === accountKey && row['Transaction Date'] >= startDay)
-    );
+    const inWindow = (row) => row._account === accountKey && row['Transaction Date'] >= startDay;
+    const previousIds = new Set(store.rows.filter(inWindow).map(row => row._id));
+    const fetchedIds = new Set(newRows.map(row => row._id));
+    const added = newRows.filter(row => !previousIds.has(row._id)).length;
+    const removed = [...previousIds].filter(id => !fetchedIds.has(id)).length;
+    store.rows = store.rows.filter(row => !inWindow(row));
     store.rows.push(...newRows);
     store.accounts[accountKey] = {
       type: account.type,
       coveredUntil: now.toISOString()
     };
 
-    console.log(`   ✓ Account ${accountKey} (${account.type}): ${activities.length} activities, ${newRows.length} trades since ${startDay}`);
+    console.log(`   ✓ Account ${accountKey} (${account.type}): ${activities.length} activities, ${newRows.length} trades since ${startDay} (${added} new, ${removed} removed)`);
     summary.accounts.push({
       number: accountKey,
       type: account.type,
       activitiesFetched: activities.length,
       tradeRows: newRows.length,
+      newTrades: added,
+      removedTrades: removed,
       fetchedFrom: startDay
     });
     summary.activitiesFetched += activities.length;
     summary.tradeRowsStored += newRows.length;
+    summary.newTrades += added;
+    summary.removedTrades += removed;
+  }
+
+  // Stays set until a reprocess succeeds (markReprocessed), so trades stored by
+  // a sync whose reprocess failed or was interrupted still get merged next time
+  if (summary.newTrades > 0 || summary.removedTrades > 0) {
+    store.reprocessPending = true;
   }
 
   store.rows.sort((a, b) => new Date(a['Transaction Date']) - new Date(b['Transaction Date']));
@@ -186,8 +203,17 @@ async function sync(options = {}) {
     ...summary,
     totalRowsInStore: store.rows.length,
     lastSyncedAt: store.lastSyncedAt,
+    reprocessPending: !!store.reprocessPending,
     csvBoundary: csvBoundary ? csvBoundary.toISOString() : null
   };
+}
+
+// Called after the portfolio pipeline has merged the stored API rows
+function markReprocessed() {
+  const store = loadStore();
+  if (!store.reprocessPending) return;
+  store.reprocessPending = false;
+  saveStore(store);
 }
 
 function getStatus() {
@@ -206,6 +232,7 @@ module.exports = {
   sync,
   getRows,
   getStatus,
+  markReprocessed,
   computeCsvBoundary,
   toDayString
 };

@@ -4,28 +4,20 @@ const questradeApi = require('../services/questrade-api');
 const questradeSync = require('../services/questrade-sync');
 
 // Re-runs the portfolio pipeline so freshly synced API trades flow into
-// holdings, P&L and caches. Uses the same fake req/res pattern portfolio.js
-// itself uses for internal reprocessing. Lazy require avoids a load cycle
-// (portfolio.js requires questrade-sync at module load).
-function triggerReprocess() {
-  const { processUploadedFiles } = require('./portfolio');
-  return new Promise((resolve) => {
-    const fakeReq = { body: {} };
-    const fakeRes = {
-      statusCode: 200,
-      status(code) { this.statusCode = code; return this; },
-      json(data) {
-        resolve({
-          triggered: true,
-          statusCode: this.statusCode,
-          message: data.message || data.error || 'Portfolio reprocessed'
-        });
-      }
+// holdings, P&L and caches. Lazy require avoids a load cycle (portfolio.js
+// requires questrade-sync at module load).
+async function triggerReprocess() {
+  const { processUploadedFilesCore } = require('./portfolio');
+  try {
+    const result = await processUploadedFilesCore();
+    return {
+      triggered: true,
+      statusCode: result.statusCode,
+      message: result.body.message || result.body.error || 'Portfolio reprocessed'
     };
-    processUploadedFiles(fakeReq, fakeRes).catch(error => {
-      resolve({ triggered: true, statusCode: 500, message: error.message });
-    });
-  });
+  } catch (error) {
+    return { triggered: true, statusCode: 500, message: error.message };
+  }
 }
 
 // Connection + sync state (does not call the Questrade API)
@@ -67,8 +59,8 @@ router.post('/sync', async (req, res) => {
     const result = await questradeSync.sync({ startDate: req.body?.startDate });
 
     let reprocess = { triggered: false };
-    if (result.tradeRowsStored > 0 || req.body?.forceReprocess) {
-      console.log('🔄 Questrade sync stored trades, reprocessing portfolio...');
+    if (result.reprocessPending || req.body?.forceReprocess) {
+      console.log(`🔄 Questrade sync: ${result.newTrades} new, ${result.removedTrades} removed — reprocessing portfolio...`);
       reprocess = await triggerReprocess();
     }
 
@@ -87,10 +79,10 @@ async function runScheduledSync() {
   try {
     console.log('⏰ Scheduled Questrade sync starting...');
     const result = await questradeSync.sync();
-    if (result.tradeRowsStored > 0) {
+    if (result.reprocessPending) {
       await triggerReprocess();
     }
-    console.log(`✅ Scheduled Questrade sync done: ${result.tradeRowsStored} trade rows stored`);
+    console.log(`✅ Scheduled Questrade sync done: ${result.newTrades} new, ${result.removedTrades} removed`);
   } catch (error) {
     console.error('❌ Scheduled Questrade sync failed:', error.message);
   }

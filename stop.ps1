@@ -1,4 +1,4 @@
-# Stop Investment Dashboard Script
+﻿# Stop Investment Dashboard Script
 # Safely stops all dashboard-related processes
 
 Write-Host "Stopping Investment Dashboard..." -ForegroundColor Red

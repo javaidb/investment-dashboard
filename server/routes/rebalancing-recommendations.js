@@ -1285,11 +1285,6 @@ function calculateBuySellScore(analysis) {
     }
   }
 
-  // Debug: log sell components for key symbols
-  if (analysis.symbol === 'MSFT' || analysis.symbol === 'AMD') {
-    console.log(`[${analysis.symbol} sell debug]`, { d200, momentum20, safetyScore, rsi, sell });
-  }
-
   // Weighted average → 0–100
   const computeScore = (components) => {
     let weightedSum = 0;
@@ -1340,3 +1335,4 @@ module.exports = router;
 module.exports.analyzeAssetTiming = analyzeAssetTiming;
 module.exports.calculateBuySellScore = calculateBuySellScore;
 module.exports.getFundamentals = getFundamentals;
+module.exports.KNOWN_CRYPTOS = KNOWN_CRYPTOS;

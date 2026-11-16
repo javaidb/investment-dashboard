@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "generatorNote": "Qualitative checklist verdicts authored by Claude (knowledge through early 2026); regenerate per-symbol by asking Claude to refresh this file. Verdicts: pass | warn | fail. Items map to research/quality-checklist.md: moat (Durability), dependencies (customer/supplier/regulatory concentration), maturityWall (Balance sheet), reinvestmentRunway (Economics), management (People / capital allocation judgment). Micro-caps without enough public information are deliberately omitted rather than guessed.",
+  "assessments": {
+    "ADP": {
+      "assessedAt": "2026-08-01",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Payroll is the stickiest enterprise workflow there is — migration risks mis-paying staff and missing tax filings, so retention runs ~90%+. Scale in multi-jurisdiction tax compliance is a genuine cost advantage competitors must rebuild per geography." },
+        "dependencies": { "verdict": "warn", "note": "No customer concentration, but earnings are geared to two exogenous variables: employment levels (pays-per-control) and interest rates on the client-funds float. Mid-market share is contested by cloud-native HCM (Paycom, Paylocity, Rippling, Gusto) and Workday upmarket." },
+        "maturityWall": { "verdict": "pass", "note": "Net debt 1.2B at 0.2x EBITDA with 12.6x interest coverage — among the strongest balance sheets in the sector. No refinancing wall of any consequence." },
+        "management": { "verdict": "pass", "note": "Net repurchases in all four years and bought below peak prices per the cashflow record; ~50 consecutive years of dividend increases. Growth has been organic and disciplined — no empire-building acquisitions." },
+        "reinvestmentRunway": { "verdict": "warn", "note": "Exceptional ROIC (~63% 4y avg) but a mature market — the business returns cash rather than redeploying it internally. Runway is PEO growth, international, and margin expansion, not a large reinvestment opportunity." }
+      },
+      "bearCase": "Employment contracts while rate cuts compress float income at the same time, hitting both earnings drivers together, as cloud-native HCM vendors keep pressuring mid-market pricing."
+    },
+    "TSLA": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "warn", "note": "Brand and charging network are real but EV pricing power has eroded under competition; FSD/robotaxi optionality unproven as a moat." },
+        "dependencies": { "verdict": "warn", "note": "China concentration on both production and demand; shrinking regulatory-credit revenue; significant key-man dependence." },
+        "maturityWall": { "verdict": "pass", "note": "Net cash position, minimal debt — no refinancing risk." },
+        "management": { "verdict": "warn", "note": "No buybacks despite cash pile; CEO attention split across ventures; comp package litigation. Capital allocation hard to predict." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Energy storage growing fast; robotaxi/Optimus are speculative but genuine reinvestment avenues." }
+      },
+      "bearCase": "Auto margins stay compressed and FSD/robotaxi fails to monetize, leaving a car company's economics under a software multiple."
+    },
+    "TSM": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Effectively the only leading-edge foundry; process leadership plus ecosystem lock-in compounds with each node." },
+        "dependencies": { "verdict": "warn", "note": "Geographic concentration in Taiwan is the defining tail risk; top customers (Apple, Nvidia) are a large revenue share." },
+        "maturityWall": { "verdict": "pass", "note": "Fortress balance sheet, structurally net cash." },
+        "management": { "verdict": "pass", "note": "Disciplined countercyclical capex, steady dividend growth, no empire building." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "AI accelerator demand plus N2/A16 roadmap; overseas fabs extend runway at modestly lower returns." }
+      },
+      "bearCase": "Taiwan geopolitics, or an AI capex digestion cycle dropping utilization just as depreciation from record capex peaks."
+    },
+    "AMZN": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Prime + logistics scale in retail; AWS switching costs and ecosystem in cloud; advertising rides both." },
+        "dependencies": { "verdict": "pass", "note": "Diversified across retail, cloud, ads; no dangerous single customer or supplier." },
+        "maturityWall": { "verdict": "pass", "note": "Modest debt vs cash generation; no meaningful wall." },
+        "management": { "verdict": "pass", "note": "Reinvestment-first culture with improved cost discipline post-2022; capex is aggressive but historically well-aimed." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "AWS/AI, advertising, international retail, healthcare experiments — runway is the bull case." }
+      },
+      "bearCase": "AI capex outruns AWS demand growth for several years while retail margins compress in a consumer downturn."
+    },
+    "MSFT": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Enterprise lock-in across M365, Azure, identity (Entra), and now Copilot distribution; switching costs are generational." },
+        "dependencies": { "verdict": "pass", "note": "Broadly diversified; OpenAI relationship is a two-way dependency worth watching but not thesis-breaking." },
+        "maturityWall": { "verdict": "pass", "note": "AAA-adjacent balance sheet; debt trivial vs cash flow." },
+        "management": { "verdict": "pass", "note": "Consistent buybacks + growing dividend; large M&A (Activision) integrated without drama." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Azure AI, Copilot seats, security — deploying enormous capital at stated high returns, though AI capex ROI is the open question." }
+      },
+      "bearCase": "AI infrastructure spend fails to earn its cost of capital as models commoditize, compressing both margins and the multiple."
+    },
+    "MSTR": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "fail", "note": "No operating moat — it is a leveraged bitcoin holding vehicle; the legacy software business is immaterial." },
+        "dependencies": { "verdict": "fail", "note": "Thesis is entirely BTC price plus continued access to capital markets at a premium to NAV." },
+        "maturityWall": { "verdict": "warn", "note": "Convertible ladder through the late 2020s; refinancing depends on the stock trading above conversion prices." },
+        "management": { "verdict": "warn", "note": "The issuance flywheel (sell stock above NAV, buy BTC) is accretive in bull markets and reverses viciously in bear markets." },
+        "reinvestmentRunway": { "verdict": "warn", "note": "Runway equals ability to keep issuing securities; not an operating concept here." }
+      },
+      "bearCase": "A deep BTC drawdown collapses the premium to NAV, forcing dilution or asset sales into weakness to service the convert stack."
+    },
+    "IREN": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "fail", "note": "Compute is a commodity; secured power capacity is an edge but not a durable moat." },
+        "dependencies": { "verdict": "warn", "note": "BTC economics, power contracts, and a small number of prospective AI colocation tenants." },
+        "maturityWall": { "verdict": "warn", "note": "Rapid debt- and equity-funded expansion; capital structure is being built in real time." },
+        "management": { "verdict": "warn", "note": "Serial equity issuance funds growth — necessary but persistently dilutive." },
+        "reinvestmentRunway": { "verdict": "warn", "note": "AI colocation pivot is promising but capital-hungry and unproven at underwritten rates." }
+      },
+      "bearCase": "Post-halving mining economics stay thin and AI colocation deals land slower or cheaper than the buildout assumed."
+    },
+    "UNH": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Scale in managed care plus Optum vertical integration (PBM, physicians, data) that no competitor replicates." },
+        "dependencies": { "verdict": "warn", "note": "Heavily exposed to Medicare Advantage rate policy, PBM regulatory scrutiny, and DOJ attention." },
+        "maturityWall": { "verdict": "pass", "note": "Investment-grade ladder, no wall; cash generation covers comfortably." },
+        "management": { "verdict": "warn", "note": "2025 was a credibility reset — withdrawn guidance, CEO change, cost-trend misses. Track record before that was excellent." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Optum Health value-based care remains a long deployment runway." }
+      },
+      "bearCase": "The Medicare Advantage margin reset proves structural rather than cyclical while PBM economics get legislated down simultaneously."
+    },
+    "TEM": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "warn", "note": "The clinical+molecular data asset is real but the 'data moat' monetization is unproven; diagnostics is competitive." },
+        "dependencies": { "verdict": "warn", "note": "Reimbursement decisions and a handful of large pharma data deals drive the model." },
+        "maturityWall": { "verdict": "warn", "note": "Convertibles plus ongoing cash burn — funding needs persist until profitability." },
+        "management": { "verdict": "warn", "note": "Founder-led and aggressive; historical related-party arrangements warrant attention." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Genomics volume growth plus data licensing expansion." }
+      },
+      "bearCase": "Path to profitability keeps slipping while diagnostics reimbursement tightens, forcing dilutive raises."
+    },
+    "ASTS": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "warn", "note": "First-mover direct-to-device constellation with MNO spectrum partnerships, but Starlink D2D is a formidable fast-follower." },
+        "dependencies": { "verdict": "fail", "note": "Launch cadence, MNO partner commitments, and continual capital access must all cooperate." },
+        "maturityWall": { "verdict": "warn", "note": "Pre-revenue-scale buildout means recurring raises until the constellation monetizes." },
+        "management": { "verdict": "warn", "note": "History of timeline slippage and heavy dilution, though technical milestones have landed." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "If the network works at scale, the addressable market is enormous." }
+      },
+      "bearCase": "Starlink D2D commoditizes the service before AST reaches commercial scale, while funding needs compound dilution."
+    },
+    "NVO": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "GLP-1 duopoly with manufacturing scale that gates the whole market; decades of peptide expertise." },
+        "dependencies": { "verdict": "warn", "note": "Revenue concentrated in one franchise; US pricing policy and compounding pressure; Lilly's oral pipeline is a direct threat." },
+        "maturityWall": { "verdict": "pass", "note": "Minimal leverage; foundation-controlled and conservatively financed." },
+        "management": { "verdict": "warn", "note": "CEO change under pressure after pipeline communication missteps; capital allocation itself remains sound (buybacks, capacity investment)." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Obesity market penetration is still early; capacity expansion is the binding constraint." }
+      },
+      "bearCase": "Lilly's orforglipron plus payer pricing pressure erode share and price faster than the obesity market grows."
+    },
+    "CVX": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "warn", "note": "Commodity producer — the 'moat' is a low-cost Permian position and Tengiz scale, which is cost advantage, not pricing power." },
+        "dependencies": { "verdict": "warn", "note": "Oil price sets everything; Tengiz concentrates meaningful cash flow in Kazakhstan." },
+        "maturityWall": { "verdict": "pass", "note": "Low leverage for the sector; balance sheet built to buy countercyclically." },
+        "management": { "verdict": "pass", "note": "Steady buyback/dividend cadence through the cycle; Hess resolution closed the strategic gap." },
+        "reinvestmentRunway": { "verdict": "warn", "note": "Disciplined by design — returns capital rather than growing; terminal-value question is structural." }
+      },
+      "bearCase": "Sustained sub-$60 oil forces buyback cuts while the energy transition compresses the multiple on peak earnings."
+    },
+    "SOFI": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "warn", "note": "Bank charter plus digital cost structure is an edge, but consumer fintech has weak switching costs." },
+        "dependencies": { "verdict": "warn", "note": "Consumer credit cycle, deposit cost competition, and student-loan policy shifts." },
+        "maturityWall": { "verdict": "pass", "note": "Deposit-funded since the charter; wholesale refinancing dependence is modest." },
+        "management": { "verdict": "warn", "note": "Execution has beaten skeptics, but stock-based comp is heavy and the growth story leans on serial product launches." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Cross-sell flywheel and the loan-platform (capital-light) pivot both have room." }
+      },
+      "bearCase": "Consumer credit deterioration hits the personal-loan book just as funding costs stay sticky, exposing the growth multiple."
+    },
+    "NOW": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Workflow platform embedded in enterprise operations; renewal rates and expansion economics evidence real lock-in." },
+        "dependencies": { "verdict": "pass", "note": "Diversified enterprise base; federal exposure is a watch item, not a concentration." },
+        "maturityWall": { "verdict": "pass", "note": "Net cash; debt immaterial." },
+        "management": { "verdict": "pass", "note": "Consistent execution and organic-first strategy; buybacks offset dilution rather than shrink the count — adequate, not exceptional." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Agentic AI on the platform expands the seat and workflow surface." }
+      },
+      "bearCase": "Agentic AI lets enterprises assemble workflows outside SaaS platforms, pressuring seat-based pricing across the category."
+    },
+    "CCO.TO": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Tier-one low-cost uranium assets (McArthur River/Cigar Lake) plus the Westinghouse stake; long-term contract book smooths the cycle." },
+        "dependencies": { "verdict": "warn", "note": "JV exposure to Kazakh supply logistics; utility contracting cycle timing drives realized prices." },
+        "maturityWall": { "verdict": "pass", "note": "Conservative leverage; financing capacity preserved through the last downcycle." },
+        "management": { "verdict": "pass", "note": "Supply discipline (kept capacity idle until prices justified restart) is rare in mining." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Nuclear buildout and SMR pipeline extend demand; brownfield expansion optionality." }
+      },
+      "bearCase": "Uranium price rolls over as idled supply returns and SMR timelines slip to the 2030s."
+    },
+    "ENB": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Irreplaceable pipeline network with regulated or take-or-pay cash flows; permitting makes new competition nearly impossible." },
+        "dependencies": { "verdict": "warn", "note": "Line 5 legal exposure; long-term volume risk from the energy transition." },
+        "maturityWall": { "verdict": "warn", "note": "Structurally high leverage (~4.5–5× EBITDA) means continuous refinancing — manageable but permanently rate-sensitive." },
+        "management": { "verdict": "warn", "note": "Long history of funding growth with equity issuance; dividend commitment constrains flexibility." },
+        "reinvestmentRunway": { "verdict": "warn", "note": "Gas utility acquisitions bought growth, but at leverage; organic runway is modest." }
+      },
+      "bearCase": "Rates stay elevated while regulators tighten, squeezing a levered dividend model with limited organic growth."
+    },
+    "CEG": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "pass", "note": "Largest US nuclear fleet — carbon-free, dispatchable capacity that cannot be replicated this decade." },
+        "dependencies": { "verdict": "warn", "note": "Power prices and capacity auctions, the nuclear PTC floor, and Calpine integration all matter simultaneously." },
+        "maturityWall": { "verdict": "pass", "note": "Investment grade with a manageable ladder." },
+        "management": { "verdict": "pass", "note": "Microsoft PPA and Crane restart were shrewd; buybacks alongside growth capex." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Datacenter PPAs and uprates monetize the fleet at premium prices." }
+      },
+      "bearCase": "Datacenter demand disappoints and capacity prices mean-revert while the PTC's political support shifts."
+    },
+    "SE": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "warn", "note": "Shopee has scale leadership in SEA but TikTok Shop keeps the category contestable; Garena is hit-driven; Monee is young." },
+        "dependencies": { "verdict": "warn", "note": "Free Fire is still a single-title profit engine; SEA macro and FX swings pass straight through." },
+        "maturityWall": { "verdict": "pass", "note": "Net cash after the 2023-24 profitability pivot; converts manageable." },
+        "management": { "verdict": "pass", "note": "Executed a genuine pivot from growth-at-all-costs to profitable growth — rare and creditable." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "SEA e-commerce penetration and consumer credit are both early." }
+      },
+      "bearCase": "A renewed TikTok Shop subsidy war compresses Shopee take-rates while Free Fire monetization decays."
+    },
+    "MRVL": {
+      "assessedAt": "2026-07-31",
+      "assessedBy": "claude",
+      "items": {
+        "moat": { "verdict": "warn", "note": "Custom-silicon design wins and electro-optics are sticky per program, but the customer owns the roadmap — renewal is never guaranteed." },
+        "dependencies": { "verdict": "warn", "note": "AI custom silicon concentrated in a few hyperscaler programs; losing or sharing one flagship program moves the whole thesis." },
+        "maturityWall": { "verdict": "pass", "note": "Manageable ladder, investment grade." },
+        "management": { "verdict": "warn", "note": "Portfolio focus is right, but guidance credibility took hits in 2025; buybacks steady." },
+        "reinvestmentRunway": { "verdict": "pass", "note": "Custom AI accelerator TAM and optical interconnect both expand with every datacenter generation." }
+      },
+      "bearCase": "A hyperscaler dual-sources or in-houses a flagship ASIC program, and the market reprices the custom-silicon annuity assumption."
+    }
+  }
+}

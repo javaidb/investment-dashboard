@@ -10,7 +10,41 @@ const watchlistCache = require('../watchlist-cache');
 const fileTracker = require('../file-tracker');
 const questradeSync = require('../services/questrade-sync');
 const { fetchYahooChart } = require('../utils/yahoo-finance');
-const { getUSDtoCADRate } = require('../utils/currency');
+const { getUSDtoCADRate, getDailyRates } = require('../utils/currency');
+const { orderTradesForCosting } = require('../utils/trade-order');
+const canadianListings = require('../utils/canadian-listings');
+const { isCanadianFundCode, fetchCanadianFundHistory } = require('../services/recurring-investments');
+
+const RECURRING_INVESTMENTS_FILE = path.join(__dirname, '../data/recurring-investments.json');
+
+/**
+ * Read the recurring-investments config synchronously.
+ *
+ * The service module exposes an async loader, but the price-cache pass builds
+ * its symbol list before any awaiting starts, and a config file this small is
+ * not worth restructuring that around.
+ */
+function loadRecurringInvestments() {
+  try {
+    if (!fs.existsSync(RECURRING_INVESTMENTS_FILE)) return [];
+    const config = JSON.parse(fs.readFileSync(RECURRING_INVESTMENTS_FILE, 'utf8'));
+    return (config.recurringInvestments || []).filter(i => i && i.symbol && i.active !== false);
+  } catch (error) {
+    console.warn(`⚠️ Could not read recurring investments: ${error.message}`);
+    return [];
+  }
+}
+
+function getRecurringInvestmentSymbols() {
+  return loadRecurringInvestments().map(i => i.symbol.toUpperCase());
+}
+
+function getRecurringInvestmentName(symbol) {
+  const match = loadRecurringInvestments().find(
+    i => i.symbol.toUpperCase() === String(symbol).toUpperCase()
+  );
+  return match ? match.name : null;
+}
 // Lazy-required to avoid circular dependency at module load time
 let _getFundamentals = null;
 function getFundamentalsLazy(symbol) {
@@ -56,24 +90,71 @@ const PORTFOLIO_FILE = path.join(__dirname, '../data/cache', 'portfolios.json');
 // Master portfolio ID - single source of truth for all portfolio data
 const MASTER_PORTFOLIO_ID = 'master-portfolio';
 
-// Normalize symbol by removing exchange suffix (e.g., ABC.TO -> ABC)
-// Some symbols share a ticker with a US stock and must always use the .TO suffix
-// to avoid resolving to the wrong company (e.g. CCO = Cameco on TSX, but
-// Clear Channel Outdoor on NYSE).
-const FORCE_TO_SYMBOLS = new Set(['XEQT', 'CCO']);
+// Parsed trades are cached in the file registry and only re-parsed when the
+// source file changes. Bump this to force a one-time reparse of every source
+// when parsing/normalization rules change (v2: Canadian listing suffixes are
+// preserved instead of stripped; v3: the TSX USD-denominated class folds into
+// its CAD twin; v4: Wealthsimple renamed activities-export's transaction_date
+// column to effective_at and made it a timestamp).
+const PARSER_VERSION = 4;
 
-function normalizeSymbol(symbol) {
+// Normalize a trade symbol to its canonical form.
+//
+// Canadian tickers can collide with unrelated US companies (DLR.TO is the
+// Global X US Dollar ETF, but bare DLR is Digital Realty on NYSE), so
+// explicit exchange information from a trade source must never be thrown
+// away:
+// - A symbol with a .TO/.V/.CN suffix keeps it, and the mapping is recorded
+//   in the Canadian-listings registry (see utils/canadian-listings.js).
+// - A bare ticker known to be a Canadian listing gets its suffix added,
+//   unless the trade is in USD (then the bare US listing is the one meant).
+// - Any other exchange suffix is stripped (ABC.XYZ -> ABC), as before.
+const CANADIAN_SUFFIX_RE = /^(.+)\.(TO|V|CN)$/;
+
+// The TSX lists a USD-denominated class of some securities under a ".U"
+// ticker (DLR.TO and DLR.U.TO are the same Global X US Dollar ETF unit). A
+// Norbert's Gambit buys the CAD class, journals the units to the USD class
+// and sells them there, so the two tickers have to fold into a single holding
+// - otherwise the buy leaves a phantom position open and the sell is dropped
+// for "insufficient quantity" against an empty USD-class holding.
+const TSX_USD_CLASS_RE = /^(.+)\.U\.(TO|V|CN)$/;
+const BARE_USD_CLASS_RE = /^(.+)\.U$/;
+
+function normalizeSymbol(symbol, currency) {
   if (!symbol) return symbol;
 
-  // Get the base symbol (before any dot)
-  const baseSymbol = symbol.split('.')[0].toUpperCase();
+  const upper = symbol.trim().toUpperCase();
 
-  // Force .TO suffix for known ambiguous Canadian tickers
-  if (FORCE_TO_SYMBOLS.has(baseSymbol)) {
-    return baseSymbol + '.TO';
+  const usdClassMatch = upper.match(TSX_USD_CLASS_RE);
+  if (usdClassMatch) {
+    canadianListings.register(usdClassMatch[1], usdClassMatch[2]);
+    return `${usdClassMatch[1]}.${usdClassMatch[2]}`;
   }
 
-  // For other symbols, remove exchange suffix
+  const canadianMatch = upper.match(CANADIAN_SUFFIX_RE);
+  if (canadianMatch) {
+    canadianListings.register(canadianMatch[1], canadianMatch[2]);
+    return upper;
+  }
+
+  // Sources that drop the exchange suffix report the USD class bare (DLR.U).
+  // The trade is in USD, so the currency check below would resolve it to the
+  // colliding US listing; only the registry knows it is Canadian.
+  const bareUsdClassMatch = upper.match(BARE_USD_CLASS_RE);
+  if (bareUsdClassMatch) {
+    const knownSuffix = canadianListings.getSuffix(bareUsdClassMatch[1]);
+    if (knownSuffix) {
+      return `${bareUsdClassMatch[1]}.${knownSuffix}`;
+    }
+  }
+
+  const baseSymbol = upper.split('.')[0];
+  if (currency !== 'USD') {
+    const knownSuffix = canadianListings.getSuffix(baseSymbol);
+    if (knownSuffix) {
+      return `${baseSymbol}.${knownSuffix}`;
+    }
+  }
   return baseSymbol;
 }
 
@@ -377,26 +458,12 @@ const portfolios = loadPortfolios();
       // Wait a moment for the server to fully initialize
       setTimeout(async () => {
         try {
-          const fakeReq = { body: {}, params: {}, query: {} };
-          const fakeRes = {
-            json: (data) => {
-              console.log('✅ Startup auto-reprocessing completed successfully');
-              // Reload portfolios from updated cache
-              const updatedPortfolios = loadPortfolios();
-              portfolios.clear();
-              for (const [id, portfolio] of updatedPortfolios.entries()) {
-                portfolios.set(id, portfolio);
-              }
-              console.log('📊 Reloaded portfolios after startup processing');
-            },
-            status: (code) => ({
-              json: (data) => {
-                console.warn('⚠️ Startup auto-reprocessing failed:', data);
-              }
-            })
-          };
-
-          await processUploadedFiles(fakeReq, fakeRes);
+          const result = await processUploadedFilesCore();
+          if (result.statusCode === 200) {
+            console.log('✅ Startup auto-reprocessing completed successfully');
+          } else {
+            console.warn('⚠️ Startup auto-reprocessing failed:', result.body);
+          }
         } catch (error) {
           console.warn('⚠️ Startup auto-reprocessing error:', error.message);
         }
@@ -421,33 +488,21 @@ let lastModificationCheckAt = 0;
 const MODIFICATION_CHECK_INTERVAL_MS = 30 * 1000;
 
 // Reprocess CSVs in the background when uploads changed on disk. Requests are
-// served from existing data immediately; the refreshed portfolios are swapped
-// in when processing completes. The isProcessing flag prevents overlap.
+// served from existing data immediately; the core pipeline updates the
+// in-memory portfolios map when processing completes and manages the
+// isProcessing lock itself.
 function startBackgroundReprocess() {
-  isProcessing = true;
-  const fakeReq = { body: {}, params: {}, query: {} };
-  const fakeRes = {
-    json: () => {
-      console.log('✅ Background auto-reprocessing completed');
-      const updatedPortfolios = loadPortfolios();
-      for (const [id, portfolio] of updatedPortfolios.entries()) {
-        portfolios.set(id, portfolio);
-      }
-      console.log('📊 Reloaded portfolios after auto-processing');
-      isProcessing = false;
-    },
-    status: () => ({
-      json: (data) => {
-        console.warn('⚠️ Background auto-reprocessing failed:', data);
-        isProcessing = false;
+  processUploadedFilesCore()
+    .then(result => {
+      if (result.statusCode === 200) {
+        console.log('✅ Background auto-reprocessing completed');
+      } else {
+        console.warn('⚠️ Background auto-reprocessing failed:', result.body);
       }
     })
-  };
-
-  processUploadedFiles(fakeReq, fakeRes).catch(error => {
-    console.warn('⚠️ Background auto-reprocessing error:', error.message);
-    isProcessing = false;
-  });
+    .catch(error => {
+      console.warn('⚠️ Background auto-reprocessing error:', error.message);
+    });
 }
 
 const autoReprocessMiddleware = (req, res, next) => {
@@ -1374,7 +1429,7 @@ router.get('/insights', async (req, res) => {
     });
 
     // Calculate win/loss stats from realized trades
-    const winLossStats = calculateWinLossStats(masterPortfolio.trades);
+    const winLossStats = await calculateWinLossStats(masterPortfolio.trades);
 
     // Calculate sector performance
     const sectorPerformance = calculateSectorPerformance(holdingsWithPrices, masterPortfolio.trades);
@@ -1419,23 +1474,31 @@ router.get('/insights', async (req, res) => {
 
 // Per-account share distribution (TFSA / RRSP / FHSA / Non-Reg)
 // Returns net shares per (symbol, account) so the frontend can multiply by its live currentValue,
-// ensuring account values always sum to the displayed portfolio total.
+// ensuring account values always sum to the displayed portfolio total. Also returns realized P&L
+// per account, so callers can show total (realized + unrealized) return per account.
 // NOTE: must be before /:portfolioId to avoid parameter matching
-router.get('/account-breakdown', (req, res) => {
+router.get('/account-breakdown', async (req, res) => {
   try {
     const portfolios = loadPortfolios();
     const masterPortfolio = portfolios.get(MASTER_PORTFOLIO_ID);
     if (!masterPortfolio || !masterPortfolio.trades) {
-      return res.json({ symbolShares: {} });
+      return res.json({ symbolShares: {}, realizedPnL: { TFSA: 0, RRSP: 0, FHSA: 0, 'Non-Reg': 0 } });
     }
 
     const questradeAccountLookup = buildAccountTypeLookup();
+    const ACCOUNTS = ['TFSA', 'RRSP', 'FHSA', 'Non-Reg'];
+    const acctOf = (trade) => {
+      const a = getAccountTypeFromTrade(trade, questradeAccountLookup);
+      return ACCOUNTS.includes(a) ? a : 'Non-Reg';
+    };
+    // Upload folder is the broker of record; crypto-exchange trades belong to neither
+    const brokerOf = (trade) =>
+      trade.folder === 'questrade' ? 'Q' : trade.folder === 'wealthsimple' ? 'W' : null;
 
     // Net shares per (symbol, account)
     const raw = {};
     for (const trade of masterPortfolio.trades) {
-      const account = getAccountTypeFromTrade(trade, questradeAccountLookup);
-      const acct = ['TFSA','RRSP','FHSA','Non-Reg'].includes(account) ? account : 'Non-Reg';
+      const acct = acctOf(trade);
       if (!raw[trade.symbol]) raw[trade.symbol] = { TFSA: 0, RRSP: 0, FHSA: 0, 'Non-Reg': 0 };
       if (trade.action === 'buy') raw[trade.symbol][acct] += trade.quantity;
       else if (trade.action === 'sell') raw[trade.symbol][acct] -= trade.quantity;
@@ -1448,7 +1511,147 @@ router.get('/account-breakdown', (req, res) => {
       if (total > 0.001) symbolShares[sym] = dist;
     }
 
-    res.json({ symbolShares });
+    // Realized P&L. Mirrors processTrades() exactly — same trade ordering, same skip rules,
+    // same average-cost basis — but bucketed by the supplied key so a sale realizes against
+    // the average cost of that bucket's own shares.
+    const usdToCadRate = await getUSDtoCADRate();
+    // `siblingKeysOf` (optional) names buckets that may cover a sell the trade's own bucket
+    // can't. Shares move over at the sibling's average cost, modelling an in-kind transfer
+    // between brokers — without it a position opened at one broker and sold at the other
+    // would clamp and silently drop its proceeds.
+    const costLots = (keyOf, siblingKeysOf) => {
+      const lots = new Map();
+      for (const trade of orderTradesForCosting(masterPortfolio.trades)) {
+        if (trade.action === 'sell' && (trade.total === 0 || trade.price === 0)) continue;
+        if (trade.action === 'buy' && trade.total === 0 && trade.price === 0) continue;
+
+        const key = keyOf(trade);
+        if (key === null) continue;
+        if (!lots.has(key)) {
+          lots.set(key, {
+            account: acctOf(trade), broker: brokerOf(trade), isCrypto: trade.type === 'c',
+            quantity: 0, averagePrice: 0, totalInvested: 0,
+            totalAmountInvested: 0, amountSold: 0, totalBuyAmount: 0, totalBuyShares: 0,
+          });
+        }
+        const lot = lots.get(key);
+        const tradeTotalCAD = trade.currency === 'USD' ? trade.total * usdToCadRate : trade.total;
+
+        // Pull in shares from a sibling bucket before the sell branch can clamp
+        if (trade.action === 'sell' && lot.quantity < trade.quantity && siblingKeysOf) {
+          for (const sibKey of siblingKeysOf(trade)) {
+            if (lot.quantity >= trade.quantity) break;
+            const sib = sibKey === key ? null : lots.get(sibKey);
+            if (!sib || sib.quantity <= 0) continue;
+
+            const move = Math.min(trade.quantity - lot.quantity, sib.quantity);
+            const movedCost = move * sib.averagePrice;
+            // Removing shares and their cost at the average leaves the average unchanged
+            sib.quantity -= move;
+            sib.totalBuyShares = Math.max(0, sib.totalBuyShares - move);
+            sib.totalBuyAmount = Math.max(0, sib.totalBuyAmount - movedCost);
+            sib.totalAmountInvested -= movedCost;
+            sib.totalInvested = sib.quantity * sib.averagePrice;
+
+            lot.quantity += move;
+            lot.totalBuyShares += move;
+            lot.totalBuyAmount += movedCost;
+            lot.totalAmountInvested += movedCost;
+            lot.averagePrice = lot.totalBuyShares > 0 ? lot.totalBuyAmount / lot.totalBuyShares : 0;
+            lot.totalInvested = lot.quantity * lot.averagePrice;
+          }
+        }
+
+        if (trade.action === 'buy') {
+          lot.totalBuyAmount += tradeTotalCAD;
+          lot.totalBuyShares += trade.quantity;
+          lot.quantity += trade.quantity;
+          lot.totalAmountInvested += tradeTotalCAD;
+          lot.averagePrice = lot.totalBuyShares > 0 ? lot.totalBuyAmount / lot.totalBuyShares : 0;
+          lot.totalInvested = lot.quantity * lot.averagePrice;
+        } else if (trade.action === 'sell') {
+          if (lot.quantity < trade.quantity) {
+            // Oversell (usually a transfer-in with no matching buy) — realize only what we hold
+            const adjustedTotal = tradeTotalCAD * (lot.quantity / trade.quantity);
+            lot.quantity = 0;
+            lot.amountSold += adjustedTotal;
+            lot.totalInvested = 0;
+            lot.totalBuyShares = 0;
+            lot.totalBuyAmount = 0;
+            lot.averagePrice = 0;
+          } else {
+            lot.quantity -= trade.quantity;
+            lot.amountSold += tradeTotalCAD;
+            lot.totalInvested = lot.quantity * lot.averagePrice;
+            if (lot.quantity < 1e-9) {
+              lot.quantity = 0;
+              lot.totalInvested = 0;
+              lot.totalBuyShares = 0;
+              lot.totalBuyAmount = 0;
+              lot.averagePrice = 0;
+            }
+          }
+        }
+      }
+      return lots;
+    };
+
+    const zero = () => ({ TFSA: 0, RRSP: 0, FHSA: 0, 'Non-Reg': 0 });
+    const realizedPnL   = zero();
+    const grossInvested = zero(); // every buy ever made
+    const amountSold    = zero(); // proceeds of every sell
+    // Same three, restricted to crypto, so callers can net crypto out of a P&L figure
+    const crypto = { realizedPnL: zero(), grossInvested: zero(), amountSold: zero() };
+
+    for (const lot of costLots(t => `${t.symbol}|${acctOf(t)}`).values()) {
+      const costBasisOfSoldShares = lot.totalAmountInvested - lot.totalInvested;
+      const realized = lot.amountSold === 0 ? 0 : lot.amountSold - costBasisOfSoldShares;
+
+      grossInvested[lot.account] += lot.totalAmountInvested;
+      amountSold[lot.account]    += lot.amountSold;
+      realizedPnL[lot.account]   += realized;
+
+      if (lot.isCrypto) {
+        crypto.grossInvested[lot.account] += lot.totalAmountInvested;
+        crypto.amountSold[lot.account]    += lot.amountSold;
+        crypto.realizedPnL[lot.account]   += realized;
+      }
+    }
+
+    // Broker split (Q = Questrade, W = Wealthsimple). Separate lot walk keyed by
+    // (symbol, account, broker), with sells able to borrow shares from the sibling broker
+    // so a position transferred between brokers still realizes against its real cost.
+    // Crypto-exchange trades belong to neither broker and are skipped.
+    // These sum to the account figures to within a few dollars: a borrowed share carries the
+    // sibling's average cost, which blends differently than the single account-wide average.
+    const brokers = {};
+    for (const a of ACCOUNTS) brokers[a] = { Q: { realizedPnL: 0, grossInvested: 0, amountSold: 0 },
+                                             W: { realizedPnL: 0, grossInvested: 0, amountSold: 0 } };
+    const brokerLots = costLots(
+      t => brokerOf(t) && `${t.symbol}|${acctOf(t)}|${brokerOf(t)}`,
+      t => ['Q', 'W'].map(b => `${t.symbol}|${acctOf(t)}|${b}`),
+    );
+    for (const lot of brokerLots.values()) {
+      const b = brokers[lot.account][lot.broker];
+      const costBasisOfSoldShares = lot.totalAmountInvested - lot.totalInvested;
+      b.realizedPnL   += lot.amountSold === 0 ? 0 : lot.amountSold - costBasisOfSoldShares;
+      b.grossInvested += lot.totalAmountInvested;
+      b.amountSold    += lot.amountSold;
+    }
+
+    // Net shares per (symbol, account, broker) so open-position value can be split too
+    const brokerShares = {};
+    for (const trade of masterPortfolio.trades) {
+      const broker = brokerOf(trade);
+      if (!broker || !symbolShares[trade.symbol]) continue;
+      const acct = acctOf(trade);
+      if (!brokerShares[trade.symbol]) brokerShares[trade.symbol] = {};
+      if (!brokerShares[trade.symbol][acct]) brokerShares[trade.symbol][acct] = { Q: 0, W: 0 };
+      const sign = trade.action === 'buy' ? 1 : trade.action === 'sell' ? -1 : 0;
+      brokerShares[trade.symbol][acct][broker] += sign * trade.quantity;
+    }
+
+    res.json({ symbolShares, realizedPnL, grossInvested, amountSold, crypto, brokers, brokerShares });
   } catch (error) {
     res.status(500).json({ error: 'Failed to compute account breakdown', details: error.message });
   }
@@ -1687,8 +1890,6 @@ router.get('/:portfolioId/cached', async (req, res) => {
   const { portfolioId } = req.params;
   
   try {
-    console.log('💾 Portfolio CACHED request received for ID:', portfolioId);
-
     if (!portfolioId) {
       console.log('❌ No portfolio ID provided');
       return res.status(400).json({ error: 'Portfolio ID is required' });
@@ -1701,7 +1902,6 @@ router.get('/:portfolioId/cached', async (req, res) => {
       return res.status(404).json({ error: 'Portfolio not found' });
     }
 
-    console.log('✅ Portfolio found, returning cached data without API calls');
     
     // Validate portfolio structure
     if (!portfolio.holdings || !Array.isArray(portfolio.holdings)) {
@@ -1716,15 +1916,6 @@ router.get('/:portfolioId/cached', async (req, res) => {
     const holdingsWithCachedPrices = portfolio.holdings.map(holding => {
       const symbol = holding.symbol;
       const cachedHolding = holdingsCache?.cache?.get(symbol);
-
-      // Debug: Log cache lookup for first few holdings
-      if (portfolio.holdings.indexOf(holding) < 3) {
-        console.log(`🔍 Cache lookup for ${symbol}:`, {
-          found: !!cachedHolding,
-          sector: cachedHolding?.sector,
-          companyName: cachedHolding?.companyName
-        });
-      }
 
       if (cachedHolding) {
         // Calculate current values using cached prices
@@ -1815,7 +2006,6 @@ router.get('/:portfolioId/cached', async (req, res) => {
       message: 'Data retrieved from cache only, no API calls made'
     };
 
-    console.log('📦 Returning cached portfolio with', holdingsWithCachedPrices.length, 'holdings');
     res.json(response);
     
   } catch (error) {
@@ -1911,17 +2101,25 @@ function checkFileModifications() {
     }
 
     const outdatedFiles = [];
-    
+
+    // The v2.0 master-portfolio format tracks processed files in
+    // portfolioData.fileRegistry; older files may still use the legacy
+    // per-file layout (portfolioData[name].fileMetadata). Checking only the
+    // legacy layout flagged every file as "not in cache" forever, so each
+    // check kicked off a full CSV reprocess.
+    const fileRegistry = portfolioData.fileRegistry || {};
+
     // Check each file against cache
     for (const fileInfo of allFiles) {
       try {
         const fileStats = fs.statSync(fileInfo.path);
         const actualModified = fileStats.mtime.toISOString();
-        
-        // Look for this file in cache
-        const cachedFileData = portfolioData[fileInfo.name];
-        
-        if (!cachedFileData || !cachedFileData.fileMetadata) {
+
+        const registryEntry = fileRegistry[fileInfo.name];
+        const legacyEntry = portfolioData[fileInfo.name]?.fileMetadata;
+        const cachedModified = registryEntry?.lastModified || legacyEntry?.lastModified || null;
+
+        if (!cachedModified) {
           console.log(`📄 File ${fileInfo.name} not found in cache - needs processing`);
           outdatedFiles.push({
             ...fileInfo,
@@ -1931,23 +2129,17 @@ function checkFileModifications() {
           });
           continue;
         }
-        
-        const cachedModified = cachedFileData.fileMetadata.lastModified;
-        
+
         // Compare timestamps
         if (actualModified !== cachedModified) {
-          console.log(`📄 File ${fileInfo.name} is outdated:`);
-          console.log(`   Actual: ${actualModified}`);
-          console.log(`   Cached: ${cachedModified}`);
-          
+          console.log(`📄 File ${fileInfo.name} is outdated (actual ${actualModified} vs cached ${cachedModified})`);
+
           outdatedFiles.push({
             ...fileInfo,
             reason: 'Modified since cache',
             actualModified: actualModified,
             cachedModified: cachedModified
           });
-        } else {
-          console.log(`✅ File ${fileInfo.name} is up to date`);
         }
       } catch (error) {
         console.warn(`⚠️ Error checking file ${fileInfo.name}:`, error.message);
@@ -2028,10 +2220,27 @@ async function cacheStockPricesFromHoldings(holdings, options = {}) {
     };
   });
 
+  /*
+   * Recurring investments (Scotia Fundserv codes) are assets you hold, but they
+   * arrive from a config file rather than a brokerage CSV, so they appear in no
+   * holdings list and no watchlist — and were therefore in nobody's refresh
+   * list. Their cached prices sat four months stale, ~19% off the live NAV,
+   * because the only code that ever priced them was the recurring-investments
+   * page fetching on demand.
+   */
+  const recurringHoldings = getRecurringInvestmentSymbols().map(symbol => ({
+    symbol,
+    type: 's',
+    quantity: 0,
+    isRecurring: true,
+  }));
+
   // Combine portfolio holdings and custom holdings, removing duplicates
   const symbolSet = new Set(portfolioHoldings.map(h => h.symbol.toUpperCase()));
   const uniqueCustomHoldings = customHoldings.filter(h => !symbolSet.has(h.symbol.toUpperCase()));
-  let allHoldings = [...portfolioHoldings, ...uniqueCustomHoldings];
+  const seen = new Set([...symbolSet, ...uniqueCustomHoldings.map(h => h.symbol.toUpperCase())]);
+  const uniqueRecurringHoldings = recurringHoldings.filter(h => !seen.has(h.symbol.toUpperCase()));
+  let allHoldings = [...portfolioHoldings, ...uniqueCustomHoldings, ...uniqueRecurringHoldings];
 
   // Background refreshes outside market hours only need crypto - stock prices are frozen at the close
   if (options.skipStocks) {
@@ -2048,6 +2257,18 @@ async function cacheStockPricesFromHoldings(holdings, options = {}) {
   console.log(`🔄 Starting proactive caching for ${allHoldings.length} assets (${portfolioHoldings.length} portfolio + ${uniqueCustomHoldings.length} custom):`,
     allHoldings.map(h => `${h.symbol}(${h.type}${h.isCustom ? ',custom' : ''})`).join(', '));
 
+  /*
+   * Skip any symbol whose cached price is still current — market-aware, not a
+   * flat age: outside the session a stock holding the last close (or a fund
+   * holding the last NAV) is as current as it gets however old the fetch, and
+   * only live prices age. `maxAgeMs` is how old a live price may be; launch
+   * passes a longer one than the hourly tick so a dashboard started shortly
+   * after the boot sync reuses its prices instead of refetching them.
+   */
+  const maxAgeMs = options.maxAgeMs ?? 15 * 60 * 1000;
+  const { isPriceCurrent } = require('../utils/market-hours');
+  let skippedCurrent = 0;
+
   // Process assets concurrently but with a reasonable limit to avoid overwhelming APIs
   const batchSize = 5; // Reduced from 10 to 5 to avoid rate limits
   for (let i = 0; i < allHoldings.length; i += batchSize) {
@@ -2059,20 +2280,48 @@ async function cacheStockPricesFromHoldings(holdings, options = {}) {
       try {
         const rawSymbol = holding.symbol;
 
-        // Only skip API call if cache is very recent (less than 15 minutes), but always ensure cache exists
         const cachedData = holdingsCache.get(rawSymbol);
-        if (cachedData && cachedData.fetchedAt && !holdingsCache.isStale(rawSymbol)) {
-          const cacheAge = Date.now() - new Date(cachedData.fetchedAt).getTime();
-          const fifteenMinutes = 15 * 60 * 1000;
-          if (cacheAge < fifteenMinutes) {
-            console.log(`⏰ Skipping API call for ${rawSymbol} - cache is very recent (${Math.round(cacheAge / 1000 / 60)} min old)`);
+        if (cachedData && cachedData.fetchedAt) {
+          const assetType = holding.type === 'c' ? 'c' : (isCanadianFundCode(rawSymbol) ? 'f' : 's');
+          if (isPriceCurrent(cachedData.fetchedAt, assetType, new Date(), maxAgeMs).current) {
+            skippedCurrent++;
             return false; // Skip API call but cache data is available for portfolio summary
           }
         }
 
         console.log(`📈 Fetching fresh price for ${rawSymbol} (${holding.type})...`);
 
-        if (holding.type === 's') {
+        if (isCanadianFundCode(rawSymbol)) {
+          /*
+           * Mutual fund, not a listed security: Yahoo 404s on Fundserv codes,
+           * so the NAV comes from the same Barchart proxy the recurring
+           * investments page uses. NAVs are published in CAD and struck once a
+           * day after the close, so the newest row is the current price and
+           * `priceDate` is the NAV's own date rather than the moment we asked —
+           * a fund quoted at 4pm and fetched at 9pm is still that day's NAV.
+           */
+          const rows = await fetchCanadianFundHistory(rawSymbol, new Date(Date.now() - 30 * 864e5));
+
+          if (rows && rows.length > 0) {
+            const latest = rows[rows.length - 1];
+            const exchangeRate = await getUSDtoCADRate();
+
+            holdingsCache.update(rawSymbol, {
+              price: latest.close,
+              usdPrice: latest.close / exchangeRate,
+              cadPrice: latest.close,
+              companyName: getRecurringInvestmentName(rawSymbol) || rawSymbol,
+              exchangeRate,
+              fetchedAt: new Date().toISOString(),
+              priceDate: latest.date,
+              currency: 'CAD'
+            });
+
+            console.log(`✅ Cached fund ${rawSymbol}: $${latest.close} CAD (NAV ${latest.date})`);
+          } else {
+            console.warn(`⚠️ No NAV data available for fund ${rawSymbol}`);
+          }
+        } else if (holding.type === 's') {
           // Fetch stock price from Yahoo Finance with Canadian exchange fallback
           const fetched = await fetchYahooChart(rawSymbol, {}, 8000);
           const response = fetched ? { data: fetched.data } : { data: {} };
@@ -2183,7 +2432,7 @@ async function cacheStockPricesFromHoldings(holdings, options = {}) {
   }
 
   const stats = holdingsCache.getStats();
-  console.log(`💾 Price caching completed. Cache now contains ${stats.totalEntries} entries for ${allHoldings.length} holdings`);
+  console.log(`💾 Price caching completed: ${allHoldings.length - skippedCurrent} fetched, ${skippedCurrent} already current. Cache now contains ${stats.totalEntries} entries`);
 }
 
 // Helper function to process trades and calculate holdings
@@ -2197,20 +2446,12 @@ async function processTrades(trades) {
   const usdToCadRate = await getUSDtoCADRate();
   console.log(`💱 Using exchange rate: 1 USD = ${usdToCadRate} CAD`);
 
-  // Sort trades by date, then by action (buy before sell for same-day trades)
-  trades.sort((a, b) => {
-    const dateDiff = a.date - b.date;
-    if (dateDiff !== 0) return dateDiff;
+  // Order trades chronologically; same-day buys/sells follow the shared
+  // close-then-reopen rule so a full sell-out with a same-day rebuy hits
+  // zero and resets the average cost (see utils/trade-order.js)
+  const orderedTrades = orderTradesForCosting(trades);
 
-    // For same-day trades, process buys before sells
-    if (a.symbol === b.symbol) {
-      if (a.action === 'buy' && b.action === 'sell') return -1;
-      if (a.action === 'sell' && b.action === 'buy') return 1;
-    }
-    return 0;
-  });
-
-  for (const trade of trades) {
+  for (const trade of orderedTrades) {
     const symbol = trade.symbol;
 
     // Skip trades with invalid data (0 total amount or 0 price for sells)
@@ -2614,12 +2855,48 @@ function processCryptoRow(row, filename) {
   };
 }
 
+// Minimal RFC4180 field splitter for the hand-rolled CSV scans below (the main
+// ingest path uses csv-parser). Wealthsimple quotes descriptions that contain
+// commas, e.g. `"TSLA - Tesla Inc: Sold 2.0000 shares..., FX Rate: 1.3684"`,
+// which a plain split(',') would shift every later column by.
+function splitCsvLine(line) {
+  const fields = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (char === '"') {
+      if (inQuotes && line[i + 1] === '"') { current += '"'; i++; } // escaped quote
+      else inQuotes = !inQuotes;
+    } else if (char === ',' && !inQuotes) {
+      fields.push(current);
+      current = '';
+    } else {
+      current += char;
+    }
+  }
+  fields.push(current);
+  return fields;
+}
+
+// The trade date column in Wealthsimple's activities export. Files exported
+// before ~Aug 2026 use a date-only `transaction_date`; newer ones renamed it to
+// `effective_at` and made it a full ISO timestamp. Only the calendar date is
+// used either way, so both normalize to the same YYYY-MM-DD.
+function wealthsimpleActivityDate(row) {
+  const raw = (row.transaction_date || row.effective_at || '').trim();
+  return raw.substring(0, 10);
+}
+
 // Helper function to process Wealthsimple activities-export format rows
-// Format: transaction_date, settlement_date, account_id, account_type, activity_type, activity_sub_type, direction, symbol, name, currency, quantity, unit_price, commission, net_cash_amount
+// Format: transaction_date|effective_at, settlement_date, account_id, account_type, activity_type, activity_sub_type, [description], direction, symbol, name, currency, quantity, unit_price, commission, net_cash_amount
 function processWealthsimpleActivitiesRow(row, filename) {
+  const activityDate = wealthsimpleActivityDate(row);
+
   // Skip completely empty rows or rows with missing essential data
-  if (!row.transaction_date || !row.activity_type || !row.symbol || !row.quantity ||
-      row.transaction_date.trim() === '' || row.activity_type.trim() === '' ||
+  if (!activityDate || !row.activity_type || !row.symbol || !row.quantity ||
+      row.activity_type.trim() === '' ||
       row.symbol.trim() === '' || row.quantity.trim() === '') {
     console.log(`Skipping empty/invalid row in ${filename}:`, row);
     return null;
@@ -2638,7 +2915,7 @@ function processWealthsimpleActivitiesRow(row, filename) {
   }
 
   const rawSymbol = row.symbol.trim();
-  const symbol = normalizeSymbol(rawSymbol);
+  const symbol = normalizeSymbol(rawSymbol, (row.currency || '').trim().toUpperCase());
   const quantity = Math.abs(parseFloat(row.quantity)); // Use absolute value
   const unitPrice = parseFloat(row.unit_price);
   const netCashAmount = Math.abs(parseFloat(row.net_cash_amount));
@@ -2647,12 +2924,12 @@ function processWealthsimpleActivitiesRow(row, filename) {
   // Parse transaction date
   let parsedDate;
   try {
-    parsedDate = new Date(row.transaction_date);
+    parsedDate = new Date(activityDate);
     if (isNaN(parsedDate.getTime())) {
       throw new Error('Invalid date');
     }
   } catch (dateError) {
-    console.warn(`Invalid date format for ${symbol}: ${row.transaction_date}`);
+    console.warn(`Invalid date format for ${symbol}: ${activityDate}`);
     parsedDate = new Date(); // Use current date as fallback
   }
 
@@ -2716,7 +2993,7 @@ function processWealthsimpleMonthlyRow(row, filename) {
   }
 
   const rawSymbol = symbolMatch[1];
-  const symbol = normalizeSymbol(rawSymbol); // Normalize: XEQT.TO -> XEQT
+  const symbol = normalizeSymbol(rawSymbol, (row.currency || '').trim().toUpperCase());
   const quantity = parseFloat(boughtMatch ? boughtMatch[1] : soldMatch[1]);
   const amount = parseFloat(row.amount);
   
@@ -2754,10 +3031,10 @@ function processWealthsimpleMonthlyRow(row, filename) {
 // Wrapper function to detect Wealthsimple CSV format and route to appropriate parser
 function processWealthsimpleRow(row, filename) {
   // Detect format by checking for columns unique to each format
-  // Activities-export format has: transaction_date, activity_type, activity_sub_type, unit_price
+  // Activities-export format has: transaction_date (or effective_at), activity_type, activity_sub_type, unit_price
   // Monthly-statement format has: date, transaction, description, balance
 
-  if (row.transaction_date && row.activity_type && row.activity_sub_type) {
+  if ((row.transaction_date || row.effective_at) && row.activity_type && row.activity_sub_type) {
     // New activities-export format
     return processWealthsimpleActivitiesRow(row, filename);
   } else if (row.date && row.transaction && row.description) {
@@ -2832,7 +3109,7 @@ function processQuestradeRow(row, filename) {
   else if (/fhsa/i.test(rawAccountType)) accountType = 'FHSA';
 
   return {
-    symbol: normalizeSymbol(symbolUpper),
+    symbol: normalizeSymbol(symbolUpper, tradeCurrency),
     date: parsedDate,
     action: action.toLowerCase(),
     quantity: Math.abs(quantityNum), // Use absolute value for quantity
@@ -2847,13 +3124,30 @@ function processQuestradeRow(row, filename) {
 // Lightweight freshness map: { [symbol]: fetchedAt ISO string }
 router.get('/cache/freshness', (req, res) => {
   try {
+    const { isPriceCurrent, isMarketOpen } = require('../utils/market-hours');
+    const now = new Date();
+    const marketOpen = isMarketOpen(now);
+
+    // `freshness` stays a bare symbol -> timestamp map for backwards
+    // compatibility; `status` carries the judgement. Whether a price is current
+    // depends on the market clock, which the server knows and the client would
+    // otherwise have to reimplement.
     const freshness = {};
+    const status = {};
+
     if (holdingsCache && holdingsCache.cache) {
       for (const [symbol, data] of holdingsCache.cache.entries()) {
-        freshness[symbol] = data.fetchedAt || data.lastUpdated || null;
+        const fetchedAt = data.fetchedAt || data.lastUpdated || null;
+        freshness[symbol] = fetchedAt;
+        const assetType = isCanadianFundCode(symbol) ? 'f'
+          : data.sector === 'Cryptocurrency' ? 'c'
+          : 's';
+        const { current, reason, ageMs } = isPriceCurrent(fetchedAt, assetType, now);
+        status[symbol] = { fetchedAt, current, reason, ageMs, assetType };
       }
     }
-    res.json({ success: true, freshness });
+
+    res.json({ success: true, marketOpen, freshness, status });
   } catch (error) {
     res.status(500).json({ error: 'Failed to get cache freshness' });
   }
@@ -3673,32 +3967,25 @@ router.post('/auto-process', async (req, res) => {
     console.log('🔄 Auto-processing due to file modifications...');
     console.log(`📄 Outdated files: ${modificationCheck.outdatedFiles.map(f => f.name).join(', ')}`);
     
-    // Call the existing process-uploaded logic
-    const processReq = { ...req };
-    const processRes = {
-      json: (data) => {
-        res.json({
-          success: true,
-          processed: true,
-          message: `Files auto-processed due to modifications: ${modificationCheck.outdatedFiles.map(f => f.name).join(', ')}`,
-          modificationCheck: modificationCheck,
-          processingResult: data
-        });
-      },
-      status: (code) => ({
-        json: (data) => res.status(code).json({
-          success: false,
-          processed: false,
-          message: 'Auto-processing failed',
-          modificationCheck: modificationCheck,
-          error: data
-        })
-      })
-    };
+    // Run the shared processing pipeline and wrap its result
+    const result = await processUploadedFilesCore();
+    if (result.statusCode === 200) {
+      return res.json({
+        success: true,
+        processed: true,
+        message: `Files auto-processed due to modifications: ${modificationCheck.outdatedFiles.map(f => f.name).join(', ')}`,
+        modificationCheck: modificationCheck,
+        processingResult: result.body
+      });
+    }
+    return res.status(result.statusCode).json({
+      success: false,
+      processed: false,
+      message: 'Auto-processing failed',
+      modificationCheck: modificationCheck,
+      error: result.body
+    });
 
-    // Redirect to process-uploaded endpoint logic
-    return await processUploadedFiles(processReq, processRes);
-    
   } catch (error) {
     console.error('Auto-process error:', error);
     res.status(500).json({ 
@@ -3755,15 +4042,22 @@ router.post('/cleanup/duplicates', (req, res) => {
   }
 });
 
-// Extract the process-uploaded logic to a reusable function
-async function processUploadedFiles(req, res) {
+// Core CSV/API-trade processing pipeline, independent of Express. Returns
+// { statusCode, body } so both HTTP routes and internal callers (startup
+// check, background reprocess, Questrade sync) consume the same result
+// instead of constructing fake req/res objects. Never rejects for expected
+// conditions; unexpected errors surface as a 500 result.
+async function processUploadedFilesCore() {
   // Check if already processing to prevent race conditions
   if (isProcessing) {
     console.log('⚠️ Portfolio processing already in progress, rejecting request');
-    return res.status(429).json({ 
-      error: 'Portfolio processing already in progress. Please wait and try again.',
-      isProcessing: true
-    });
+    return {
+      statusCode: 429,
+      body: {
+        error: 'Portfolio processing already in progress. Please wait and try again.',
+        isProcessing: true
+      }
+    };
   }
 
   isProcessing = true;
@@ -3790,10 +4084,13 @@ async function processUploadedFiles(req, res) {
 
     if (allFiles.length === 0 && questradeApiRows.length === 0) {
       console.log('❌ No CSV files found in uploads directory and no Questrade API trades synced');
-      return res.status(404).json({
-        error: 'No trade data found',
-        suggestion: 'Place CSV files in server/uploads/wealthsimple/, server/uploads/crypto/, or server/uploads/questrade/ directories, or connect the Questrade API and sync'
-      });
+      return {
+        statusCode: 404,
+        body: {
+          error: 'No trade data found',
+          suggestion: 'Place CSV files in server/uploads/wealthsimple/, server/uploads/crypto/, or server/uploads/questrade/ directories, or connect the Questrade API and sync'
+        }
+      };
     }
 
     // Use master portfolio ID instead of generating new ones
@@ -3852,14 +4149,22 @@ async function processUploadedFiles(req, res) {
         continue;
       }
 
-      // Check if file has changed since last processing
+      // Check if file has changed since last processing (or was parsed by an
+      // older parser version)
       const existingFileData = existingFileRegistry[fileInfo.name];
-      const fileChanged = !existingFileData || existingFileData.checksum !== fileChecksum;
+      const fileChanged = !existingFileData ||
+        existingFileData.checksum !== fileChecksum ||
+        existingFileData.parserVersion !== PARSER_VERSION;
 
       if (!fileChanged) {
         console.log(`   ⏭️  File unchanged, keeping existing ${existingFileData.tradeCount} trades`);
-        // Keep file registry entry
-        newFileRegistry[fileInfo.name] = existingFileData;
+        // Keep the entry but refresh lastModified: an mtime-only change
+        // (same content re-downloaded) would otherwise flag this file as
+        // outdated on every modification check, forever
+        newFileRegistry[fileInfo.name] = {
+          ...existingFileData,
+          lastModified: fileStats.mtime.toISOString()
+        };
         continue;
       }
 
@@ -3925,6 +4230,7 @@ async function processUploadedFiles(req, res) {
             // Update file registry
             newFileRegistry[fileInfo.name] = {
               checksum: fileChecksum,
+              parserVersion: PARSER_VERSION,
               processedAt: new Date().toISOString(),
               lastModified: fileStats.mtime.toISOString(),
               folder: fileType,
@@ -3964,7 +4270,8 @@ async function processUploadedFiles(req, res) {
         .digest('hex');
       const existingApiData = existingFileRegistry[QUESTRADE_API_SOURCE];
 
-      if (existingApiData && existingApiData.checksum === apiChecksum) {
+      if (existingApiData && existingApiData.checksum === apiChecksum &&
+          existingApiData.parserVersion === PARSER_VERSION) {
         console.log(`   ⏭️  Questrade API trades unchanged, keeping existing ${existingApiData.tradeCount} trades`);
         newFileRegistry[QUESTRADE_API_SOURCE] = existingApiData;
       } else {
@@ -3985,6 +4292,7 @@ async function processUploadedFiles(req, res) {
 
         newFileRegistry[QUESTRADE_API_SOURCE] = {
           checksum: apiChecksum,
+          parserVersion: PARSER_VERSION,
           processedAt: new Date().toISOString(),
           folder: 'questrade',
           tradeCount: apiTradeIds.length,
@@ -4010,6 +4318,36 @@ async function processUploadedFiles(req, res) {
           });
         }
       });
+    }
+
+    // Canonicalize symbols across sources: a Canadian listing learned from
+    // one source (e.g. DLR.TO from the Questrade API) must also apply to
+    // bare-ticker trades of the same stock parsed earlier in this run or
+    // cached from suffix-less sources like Wealthsimple. Runs every
+    // reprocess, so registry learning order never splits a holding.
+    let canonicalized = 0;
+    for (const trade of allTradesMap.values()) {
+      if (!trade.symbol) continue;
+
+      // Fold the TSX USD-denominated class into its CAD twin (DLR.U.TO ->
+      // DLR.TO) so a Norbert's Gambit closes the position it opened.
+      const usdClassMatch = trade.symbol.match(TSX_USD_CLASS_RE);
+      if (usdClassMatch) {
+        trade.symbol = `${usdClassMatch[1]}.${usdClassMatch[2]}`;
+        canonicalized++;
+        continue;
+      }
+
+      if (trade.currency !== 'USD' && !trade.symbol.includes('.')) {
+        const knownSuffix = canadianListings.getSuffix(trade.symbol);
+        if (knownSuffix) {
+          trade.symbol = `${trade.symbol}.${knownSuffix}`;
+          canonicalized++;
+        }
+      }
+    }
+    if (canonicalized > 0) {
+      console.log(`🍁 Canonicalized ${canonicalized} trade(s) to known Canadian listings`);
     }
 
     // Convert trades map back to array
@@ -4062,11 +4400,14 @@ async function processUploadedFiles(req, res) {
     // Update file tracking to mark all files as processed
     fileTracker.updateTracking();
     fileTracker.markAsProcessed(portfolioId);
+    // The stored Questrade API rows are now merged into the portfolio
+    questradeSync.markReprocessed();
 
     console.log('✅ Master portfolio processing completed successfully');
     
-    // Pre-populate historical cache for newly discovered symbols
-    setTimeout(async () => {
+    // Pre-populate historical cache for newly discovered symbols. The headless
+    // boot sync runs its own preload right after, so it skips this one.
+    if (process.env.DASHBOARD_HEADLESS !== '1') setTimeout(async () => {
       try {
         console.log('📈 Updating historical cache for newly processed portfolio assets...');
         const historicalDataPreloader = require('../historical-data-preloader');
@@ -4082,23 +4423,35 @@ async function processUploadedFiles(req, res) {
       }
     }, 1000); // Start 1 second after response to avoid delaying user response
 
-    res.json({
-      portfolioId: portfolioId,
-      message: `Processed ${allFiles.length} CSV files successfully`,
-      summary: portfolio.summary,
-      holdings: portfolio.holdings,
-      filesProcessed: allFiles.map(f => f.name),
-      fileChanges: changes
-    });
+    return {
+      statusCode: 200,
+      body: {
+        portfolioId: portfolioId,
+        message: `Processed ${allFiles.length} CSV files successfully`,
+        summary: portfolio.summary,
+        holdings: portfolio.holdings,
+        filesProcessed: allFiles.map(f => f.name),
+        fileChanges: changes
+      }
+    };
 
   } catch (error) {
     console.error('❌ Uploaded files processing error:', error);
-    res.status(500).json({ error: 'Failed to process uploaded files: ' + error.message });
+    return {
+      statusCode: 500,
+      body: { error: 'Failed to process uploaded files: ' + error.message }
+    };
   } finally {
     // Always release the processing lock
     isProcessing = false;
     console.log('🔓 Released processing lock');
   }
+}
+
+// Thin Express wrapper around the core pipeline
+async function processUploadedFiles(req, res) {
+  const result = await processUploadedFilesCore();
+  res.status(result.statusCode).json(result.body);
 }
 
 // Portfolio asset discovery endpoints
@@ -4680,8 +5033,13 @@ async function getCurrentPriceForInsights(symbol) {
   return 0;
 }
 
-// Helper function to calculate win/loss statistics
-function calculateWinLossStats(trades) {
+// Helper function to calculate win/loss statistics.
+// All profits are converted to CAD at the trade date's USD/CAD rate. Sells
+// that exceed the recorded position (e.g. shares transferred in from another
+// broker, so no buy exists in the trade history) have no knowable cost basis;
+// the uncovered portion is excluded and the symbol is reported in
+// incompleteSymbols instead of counting its full proceeds as profit.
+async function calculateWinLossStats(trades) {
   // Group trades by symbol to track complete positions
   const symbolTrades = new Map();
 
@@ -4692,39 +5050,63 @@ function calculateWinLossStats(trades) {
     symbolTrades.get(trade.symbol).push(trade);
   }
 
+  const usdTradeTimes = trades
+    .filter(t => t.currency === 'USD')
+    .map(t => new Date(t.date).getTime());
+  const dailyRates = usdTradeTimes.length > 0
+    ? await getDailyRates(new Date(Math.min(...usdTradeTimes)))
+    : null;
+
+  const toCAD = (amount, trade) => {
+    if (trade.currency !== 'USD' || !dailyRates) return amount;
+    return amount * dailyRates.get(new Date(trade.date).toISOString().split('T')[0]);
+  };
+
   const closedPositions = [];
+  const incompleteSymbols = new Set();
 
   // Analyze each symbol for closed positions
   for (const [symbol, symbolTradeList] of symbolTrades) {
-    // Sort by date
-    const sorted = [...symbolTradeList].sort((a, b) => new Date(a.date) - new Date(b.date));
+    // Sort by date; trade dates are day-granularity, so on a same-day
+    // buy+sell process the buy first to keep the position from going negative
+    const sorted = [...symbolTradeList].sort((a, b) => {
+      const diff = new Date(a.date) - new Date(b.date);
+      if (diff !== 0) return diff;
+      return (a.action === 'buy' ? 0 : 1) - (b.action === 'buy' ? 0 : 1);
+    });
 
     let position = {
       shares: 0,
-      totalCost: 0,
-      sales: []
+      totalCost: 0 // CAD
     };
 
     for (const trade of sorted) {
       if (trade.action === 'buy') {
         position.shares += trade.quantity;
-        position.totalCost += trade.total;
+        position.totalCost += toCAD(trade.total, trade);
       } else if (trade.action === 'sell') {
-        // Calculate P&L for this sale
-        const avgCost = position.shares > 0 ? position.totalCost / position.shares : 0;
-        const saleValue = trade.total;
-        const costBasis = avgCost * trade.quantity;
-        const pnl = saleValue - costBasis;
+        // Only the portion covered by recorded buys has a cost basis. Excess
+        // under 0.1% of the sell is fractional-quantity rounding, not a
+        // genuinely missing buy, so don't flag the symbol for it.
+        const coveredQty = Math.min(trade.quantity, position.shares);
+        if ((trade.quantity - coveredQty) / trade.quantity > 0.001) {
+          incompleteSymbols.add(symbol);
+        }
+        if (coveredQty > 0) {
+          const avgCost = position.totalCost / position.shares;
+          const saleValue = toCAD(trade.total, trade) * (coveredQty / trade.quantity);
+          const costBasis = avgCost * coveredQty;
+          const pnl = saleValue - costBasis;
 
-        closedPositions.push({
-          symbol,
-          profit: pnl,
-          isWin: pnl > 0
-        });
+          closedPositions.push({
+            symbol,
+            profit: pnl,
+            isWin: pnl > 0
+          });
 
-        // Update position
-        position.shares -= trade.quantity;
-        position.totalCost -= costBasis;
+          position.shares -= coveredQty;
+          position.totalCost -= costBasis;
+        }
       }
     }
   }
@@ -4758,7 +5140,8 @@ function calculateWinLossStats(trades) {
     averageLoss,
     totalRealized,
     bestTrade: bestTrade ? { symbol: bestTrade.symbol, profit: bestTrade.profit } : null,
-    worstTrade: worstTrade ? { symbol: worstTrade.symbol, profit: worstTrade.profit } : null
+    worstTrade: worstTrade ? { symbol: worstTrade.symbol, profit: worstTrade.profit } : null,
+    incompleteSymbols: [...incompleteSymbols].sort()
   };
 }
 
@@ -5012,21 +5395,23 @@ function buildAccountTypeLookup() {
       try {
         const lines = fs.readFileSync(path.join(wsDir, filename), 'utf8').split('\n');
         if (lines.length < 2) continue;
-        const header = lines[0].split(',').map(h => h.trim());
+        const header = splitCsvLine(lines[0]).map(h => h.trim());
         const col = {};
         header.forEach((h, i) => { col[h] = i; });
 
         // Only process if account_type column exists
         if (col['account_type'] == null) continue;
+        // Exports before ~Aug 2026 name the trade date column transaction_date
+        const dateCol = col['transaction_date'] != null ? col['transaction_date'] : col['effective_at'];
 
         for (let i = 1; i < lines.length; i++) {
-          const parts = lines[i].trim().split(',');
+          const parts = splitCsvLine(lines[i].trim());
           if (parts.length < 5) continue;
           if ((parts[col['activity_type']] || '').trim().toUpperCase() !== 'TRADE') continue;
 
           const rawAccountType = (parts[col['account_type']] || '').trim();
           const symbol = (parts[col['symbol']] || '').trim();
-          const transactionDate = (parts[col['transaction_date']] || '').trim();
+          const transactionDate = (parts[dateCol] || '').trim();
           const subType = (parts[col['activity_sub_type']] || '').trim().toLowerCase(); // buy/sell
           const quantity = (parts[col['quantity']] || '').trim();
           if (!symbol || !transactionDate || !subType || !quantity) continue;
@@ -5217,4 +5602,5 @@ module.exports = router;
 // Export the cache function for startup initialization
 module.exports.cacheStockPricesFromHoldings = cacheStockPricesFromHoldings;
 module.exports.processUploadedFiles = processUploadedFiles;
+module.exports.processUploadedFilesCore = processUploadedFilesCore;
 module.exports.processQuestradeRow = processQuestradeRow;

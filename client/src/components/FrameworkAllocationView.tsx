@@ -1,16 +1,43 @@
-import React, { useMemo, useState, useCallback, useRef, useEffect } from 'react';
-import { ChevronDown, ChevronUp, X, SlidersHorizontal, Cpu, Heart, Zap, Landmark, ShoppingCart, Factory, Radio, Package, Globe, Bitcoin, Lock, LucideIcon, PieChart as PieIcon } from 'lucide-react';
+import React, { useMemo, useState, useCallback, useEffect } from 'react';
+import { ChevronDown, ChevronUp, X, SlidersHorizontal, Cpu, Heart, Zap, Landmark, ShoppingCart, Factory, Radio, Package, Globe, Bitcoin, Gem, Lock, LucideIcon, PieChart as PieIcon } from 'lucide-react';
 import { PieChart, Pie, Cell, Tooltip } from 'recharts';
 import {
-  POSITION_ROLES,
-  SECTOR_TARGETS,
-  SIZING_RULES,
+  POSITION_SEEDS,
+  SECTOR_POLICIES,
+  ROLE_TIERS,
+  QUEUE_POLICY,
+  TOTAL_POSITION_CAP,
   SECTOR_ORDER,
   ROLE_ICONS,
+  ROLE_ORDER,
+  isFrameworkExcluded,
+  minAnchorsNeeded,
+  maxPositionsInTier,
   PositionRole,
-  PositionFramework,
-  SectorTarget,
+  SectorPolicy,
 } from '../data/portfolio-framework';
+import {
+  ExitCondition,
+  PositionOverride,
+  SectorOverride,
+  OverrideMap,
+} from '../data/framework-overrides';
+import { ACCOUNTS, ACCOUNT_BY_KEY, accountKeysForSymbol } from '../data/accounts';
+import { persistSetting } from '../utils/userSettings';
+import {
+  loadFrameworkOverrides,
+  resolveFramework,
+  writeFrameworkOverride,
+  clearFrameworkOverride,
+  clearAllFrameworkOverrides,
+  defaultReviewBy,
+  daysInTier,
+  isPastReview,
+  isHeld,
+  sleeveMembers,
+  sleeveValueOf,
+  ResolvedPosition,
+} from '../utils/framework';
 
 // ── Dark palette ───────────────────────────────────────────────────────────
 const D = {
@@ -34,55 +61,32 @@ const D = {
 
 // ── Sector override management ────────────────────────────────────────────
 
-interface SectorOverride {
-  exitSector?: boolean;
-  intentionalOW?: boolean;
-  min?: number;
-  max?: number;
-}
-
 const TARGETS_KEY = 'timing-user-targets';
 function loadPriceTargets(): Record<string, number> {
   try { return JSON.parse(localStorage.getItem(TARGETS_KEY) ?? '{}'); }
   catch { return {}; }
 }
 
-const SECTOR_OV_KEY = 'portfolio-framework-sector-overrides';
+const SECTOR_OV_KEY = 'portfolio-framework-sectors-v2';
 
 function loadSectorOverrides(): Record<string, SectorOverride> {
   try { return JSON.parse(localStorage.getItem(SECTOR_OV_KEY) ?? '{}'); }
   catch { return {}; }
 }
 
-function getEffectiveSectorTarget(sector: string, ovs: Record<string, SectorOverride>): SectorTarget | undefined {
-  const base = SECTOR_TARGETS[sector];
+function getEffectiveSectorTarget(sector: string, ovs: Record<string, SectorOverride>): SectorPolicy | undefined {
+  const base = SECTOR_POLICIES[sector];
   const ov = ovs[sector];
   if (!ov) return base;
   return {
-    min: ov.min ?? base?.min ?? 0,
-    max: ov.max ?? base?.max ?? 0,
-    intentionalOW: 'intentionalOW' in ov ? ov.intentionalOW : base?.intentionalOW,
-    maxAllowed: base?.maxAllowed,
+    cap: ov.cap ?? base?.cap,
     exitSector: 'exitSector' in ov ? ov.exitSector : base?.exitSector,
+    reviewBy: ov.reviewBy ?? base?.reviewBy,
+    note: base?.note,
   };
 }
 
 // ── Position override management ──────────────────────────────────────────
-
-interface ExitCondition {
-  type: 'now' | 'pnl' | 'custom';
-  pnlPct?: number;
-  breakeven?: boolean;
-  note?: string;
-}
-
-interface PositionOverride {
-  role?: PositionRole;
-  sector?: string;
-  verdict?: 'sell' | 'decide' | null;
-  buildTarget?: number | null;
-  exitCondition?: ExitCondition | null;
-}
 
 function fmtExitLabel(ec?: ExitCondition | null): string {
   if (!ec || ec.type === 'now') return 'Exit NOW';
@@ -93,35 +97,12 @@ function fmtExitLabel(ec?: ExitCondition | null): string {
   return ec.note ? `Exit when: ${ec.note}` : 'Exit (condition)';
 }
 
-type OverrideMap = Record<string, PositionOverride>;
-const STORAGE_KEY = 'portfolio-framework-overrides';
-
-function loadOverrides(): OverrideMap {
-  try { return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}'); }
-  catch { return {}; }
-}
-
 const LOCKS_KEY = 'portfolio-framework-locks';
 function loadLocks(): Set<string> {
   try {
     const arr = JSON.parse(localStorage.getItem(LOCKS_KEY) ?? '[]');
     return new Set(Array.isArray(arr) ? arr : []);
   } catch { return new Set(); }
-}
-
-function resolvePosition(base: PositionFramework, override?: PositionOverride): PositionFramework {
-  if (!override) return base;
-  const role = override.role ?? base.role;
-  const rule = SIZING_RULES[role];
-  return {
-    ...base, role,
-    sector: override.sector ?? base.sector,
-    targetMin: rule.min, targetMax: rule.max,
-    buildTarget: 'buildTarget' in override
-      ? (override.buildTarget ?? undefined)
-      : (override.role ? undefined : base.buildTarget),
-    verdict: 'verdict' in override ? (override.verdict === null ? undefined : override.verdict) : base.verdict,
-  };
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────
@@ -138,7 +119,7 @@ interface SlimPosition {
   averagePrice?: number;
 }
 
-type PositionStatus = 'on-target' | 'undersized' | 'oversized' | 'building' | 'trimming' | 'not-held' | 'sell' | 'decide' | 'unassigned';
+type PositionStatus = 'on-target' | 'subscale' | 'oversized' | 'building' | 'trimming' | 'not-held' | 'sell' | 'decide' | 'queued' | 'unassigned';
 
 interface PositionData {
   symbol: string;
@@ -146,7 +127,7 @@ interface PositionData {
   marketValue: number;
   currentPct: number;
   isExcluded: boolean;
-  fw: PositionFramework | null;
+  fw: ResolvedPosition | null;
   status: PositionStatus;
 }
 
@@ -155,53 +136,113 @@ interface Props {
   symbolSubsectors?: Record<string, string[]>;
   symbolMomentum5?: Record<string, number>;
   symbolMomentum20?: Record<string, number>;
+  /** Net shares per account per symbol, from /api/portfolio/account-breakdown. */
+  symbolAccountShares?: Record<string, Record<string, number>>;
   showAll?: boolean;
 }
 
+/**
+ * Which registered/non-registered accounts hold a position. Colours are the
+ * sidebar's account tag colours so the same asset reads the same everywhere.
+ */
+const AccountDots: React.FC<{ accounts?: string[] }> = ({ accounts }) => {
+  if (!accounts || accounts.length === 0) return null;
+  return (
+    <span
+      style={{ display: 'inline-flex', gap: 2, flexShrink: 0, alignItems: 'center' }}
+      title={accounts.join(' · ')}
+    >
+      {accounts.map(key => {
+        const acct = ACCOUNT_BY_KEY[key];
+        if (!acct) return null;
+        return (
+          <span
+            key={key}
+            aria-label={acct.label}
+            style={{
+              width: 7, height: 7, borderRadius: 1.5,
+              background: acct.accent,
+              // Non-Reg is near-white; a hairline keeps it from glowing on dark cards
+              border: `1px solid ${acct.border}`,
+              display: 'inline-block',
+            }}
+          />
+        );
+      })}
+    </span>
+  );
+};
+
 // ── Helpers ───────────────────────────────────────────────────────────────
 
-function getPositionStatus(currentPct: number, fw: PositionFramework | null, held: boolean): PositionStatus {
+/**
+ * Precedence matters. `buildTarget` stays ahead of the cap check because it is
+ * explicit user intent rather than a rule-derived bound. The floor check comes
+ * last and only fires where a floor exists — under the two-tier model that is
+ * Anchors always and Speculatives at the subscale threshold, never the queue.
+ */
+function getPositionStatus(currentPct: number, fw: ResolvedPosition | null, held: boolean): PositionStatus {
   if (!fw) return held ? 'unassigned' : 'not-held';
   if (fw.verdict === 'sell') return held ? 'sell' : 'not-held';
   if (fw.verdict === 'decide') return held ? 'decide' : 'not-held';
   if (!held) return 'not-held';
+  if (fw.role === null) return 'queued';
   if (fw.buildTarget) {
     if (currentPct < fw.buildTarget) return 'building';
     if (currentPct > fw.buildTarget) return 'trimming';
     return 'on-target';
   }
-  if (currentPct > fw.targetMax + 1) return 'oversized';
-  if (currentPct < fw.targetMin - 0.5) return 'undersized';
+  if (fw.capPct != null && currentPct > fw.capPct + 1) return 'oversized';
+  if (fw.floorPct != null && currentPct < fw.floorPct - 0.5) return 'subscale';
   return 'on-target';
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────
 
 const STATUS_BADGE: Record<PositionStatus, { label: string; style: React.CSSProperties }> = {
-  'on-target':  { label: 'On target',  style: { background: '#0a2a1a', color: D.green,  border: '1px solid #1a4a2a' } },
+  // "In band", not "On target": there is no target to be on — a floor and a cap
+  // bound a region, and the middle of that region means nothing in particular.
+  'on-target':  { label: 'In band',    style: { background: '#0a2a1a', color: D.green,  border: '1px solid #1a4a2a' } },
   'building':   { label: 'Building',   style: { background: '#1a1500', color: D.yellow, border: '1px solid #2a2500' } },
   'oversized':  { label: 'Oversized',  style: { background: '#2a0a0a', color: D.red,    border: '1px solid #4a1a1a' } },
-  'undersized': { label: 'Undersized', style: { background: '#1a1500', color: '#eab308',border: '1px solid #2a2500' } },
+  // "Subscale" not "Undersized": the action is size up or exit, never just buy more.
+  'subscale':   { label: 'Subscale',   style: { background: '#1a1500', color: '#eab308',border: '1px solid #2a2500' } },
   'not-held':   { label: 'Not held',   style: { background: D.inner,   color: D.dim,    border: `1px solid ${D.border}` } },
   'trimming':   { label: 'Trimming',   style: { background: '#2a1000', color: D.orange, border: '1px solid #4a2000' } },
   'sell':       { label: 'Exit',       style: { background: '#2a0a0a', color: D.red,    border: '1px solid #4a1a1a' } },
   'decide':     { label: 'Decide',     style: { background: '#1a0a2a', color: D.violet, border: '1px solid #2a1a4a' } },
+  'queued':     { label: 'Review',     style: { background: '#12161f', color: D.sub,    border: `1px solid ${D.border}` } },
   'unassigned': { label: 'Unassigned', style: { background: D.inner,   color: D.dimmer, border: `1px solid ${D.border}` } },
-};
-
-const ROLE_SLEEVE_TARGETS: Record<PositionRole, { min: number; max: number }> = {
-  Anchor:      { min: 40, max: 55 },
-  Supporting:  { min: 20, max: 30 },
-  Speculative: { min: 10, max: 20 },
 };
 
 const ROLE_BADGE_STYLE: Record<PositionRole, React.CSSProperties> = {
   Anchor:      { background: '#0a0a2a', color: D.indigo, border: '1px solid #1a1a4a' },
-  Supporting:  { background: '#0a2a1a', color: D.green,  border: '1px solid #1a4a2a' },
   Speculative: { background: '#1a1500', color: D.yellow, border: '1px solid #2a2500' },
 };
 
-const ROLE_ORDER: Record<PositionRole, number> = { Anchor: 0, Supporting: 1, Speculative: 2 };
+/** Queue sorts between the two tiers: not an anchor, not a deliberate bet. */
+const QUEUE_RANK = 1.5;
+const rankOf = (fw: ResolvedPosition | null) =>
+  !fw ? 3 : fw.role === null ? QUEUE_RANK : ROLE_ORDER[fw.role];
+
+/** Row glyph — handles both the queue (no role) and never-classified (no fw). */
+const roleGlyph = (fw: ResolvedPosition | null): { icon: string; color: string } => {
+  if (!fw) return { icon: '○', color: D.dimmer };
+  if (fw.role === null) return { icon: QUEUE_POLICY.icon, color: QUEUE_POLICY.color };
+  return { icon: ROLE_ICONS[fw.role], color: ROLE_TIERS[fw.role].color };
+};
+
+/** The band label for a resolved position, e.g. "≤3%", "8–15%", "→6%". */
+const bandLabel = (fw: ResolvedPosition | null): string => {
+  if (!fw || fw.verdict === 'sell') return '—';
+  if (fw.buildTarget) return `→ ${fw.buildTarget}%`;
+  if (fw.role === null) return 'queued';
+  const { floorPct, capPct } = fw;
+  if (floorPct != null && capPct != null) return `${floorPct}–${capPct}%`;
+  if (capPct != null) return `≤${capPct}%`;
+  if (floorPct != null) return `≥${floorPct}%`;
+  return '—';
+};
 
 const SECTOR_ICONS: Record<string, LucideIcon> = {
   'Tech':               Cpu,
@@ -214,6 +255,7 @@ const SECTOR_ICONS: Record<string, LucideIcon> = {
   'Materials':          Package,
   'Broad Market':       Globe,
   'Cryptocurrency':     Bitcoin,
+  'Commodities':        Gem,
 };
 
 const SECTOR_COLORS: Record<string, string> = {
@@ -227,6 +269,7 @@ const SECTOR_COLORS: Record<string, string> = {
   'Materials':          '#d97706',
   'Broad Market':       '#14b8a6',
   'Cryptocurrency':     '#eab308',
+  'Commodities':        '#94a3b8',
 };
 
 const MODAL_VERDICTS = [
@@ -238,11 +281,14 @@ const MODAL_VERDICTS = [
 // ── Static Asset Allocation Bar ───────────────────────────────────────────
 
 const StaticAssetBar: React.FC<{
-  positions: { symbol: string; shares?: number; marketValue: number; sector?: string }[];
+  positions: { symbol: string; shares?: number; marketValue: number; sector?: string; type?: string }[];
   colors: Record<string, string>;
   sectorOrder: string[];
 }> = ({ positions, colors, sectorOrder }) => {
-  const held = positions.filter(p => (p.shares ?? 0) >= 0.001 && p.marketValue > 0);
+  // Same exclusion as the sleeve, so this bar's percentages share a denominator
+  // with every other number on the page rather than quietly using its own.
+  const held = positions.filter(p =>
+    (p.shares ?? 0) >= 0.001 && p.marketValue > 0 && !isFrameworkExcluded(p.symbol, p.type));
   const total = held.reduce((s, p) => s + p.marketValue, 0) || 1;
 
   const sorted = [...held].sort((a, b) => {
@@ -289,113 +335,74 @@ const StaticAssetBar: React.FC<{
   );
 };
 
-// ── Draggable Sector Allocation Bar ───────────────────────────────────────
+// ── Sector Allocation Bar (actual vs cap) ─────────────────────────────────
 
-const DraggableAllocationBar: React.FC<{
+/**
+ * Was a draggable bar whose widths were each sector's target max, renormalised
+ * to fill the row — a number corresponding to nothing in the portfolio. Under
+ * ceilings that is meaningless (ceilings are not a partition, and dragging one
+ * down should not push a neighbour up), and the drag handler additionally
+ * back-derived each sector's min from the old min/max ratio, silently rewriting
+ * minimums that were never touched.
+ *
+ * Now: width = actual share of sleeve, so the widths genuinely sum to 100.
+ * Caps are edited in the sector modal.
+ */
+const SectorAllocationBar: React.FC<{
   sectors: string[];
-  getTarget: (s: string) => SectorTarget | undefined;
-  applyOv: (sector: string, ov: SectorOverride) => void;
+  sectorData: Record<string, { sectorPct: number }>;
+  getTarget: (s: string) => SectorPolicy | undefined;
   colors: Record<string, string>;
-}> = ({ sectors, getTarget, applyOv, colors }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const dragRef = useRef<{ idx: number; startX: number; startMaxes: number[] } | null>(null);
+}> = ({ sectors, sectorData, getTarget, colors }) => {
+  const rows = sectors
+    .map(s => ({ sector: s, pct: sectorData[s]?.sectorPct ?? 0, cap: getTarget(s)?.cap }))
+    .filter(r => r.pct > 0.05);
+  const total = rows.reduce((sum, r) => sum + r.pct, 0) || 100;
 
-  const activeSectors = sectors.filter(s => {
-    const t = getTarget(s);
-    return t && !t.exitSector;
-  });
-
-  const maxes = activeSectors.map(s => getTarget(s)?.max ?? 0);
-  const totalMax = maxes.reduce((a, b) => a + b, 0) || 100;
-
-  const handleMouseDown = (e: React.MouseEvent, idx: number) => {
-    e.preventDefault();
-    if (!containerRef.current) return;
-    dragRef.current = { idx, startX: e.clientX, startMaxes: [...maxes] };
-
-    const onMove = (me: MouseEvent) => {
-      if (!dragRef.current || !containerRef.current) return;
-      const containerWidth = containerRef.current.offsetWidth;
-      const dx = me.clientX - dragRef.current.startX;
-      const dPct = (dx / containerWidth) * totalMax;
-
-      const newMaxes = [...dragRef.current.startMaxes];
-      const li = dragRef.current.idx;
-      const ri = li + 1;
-
-      const newLeft  = Math.max(1, newMaxes[li] + dPct);
-      const newRight = Math.max(1, newMaxes[ri] - dPct);
-      if (newLeft + newRight !== newMaxes[li] + newMaxes[ri]) return;
-
-      newMaxes[li] = newLeft;
-      newMaxes[ri] = newRight;
-
-      const leftSector  = activeSectors[li];
-      const rightSector = activeSectors[ri];
-      const lt = getTarget(leftSector);
-      const rt = getTarget(rightSector);
-      const lRatio = lt && lt.max ? lt.min / lt.max : 0.6;
-      const rRatio = rt && rt.max ? rt.min / rt.max : 0.6;
-
-      applyOv(leftSector,  { max: Math.round(newLeft),  min: Math.max(0, Math.round(newLeft  * lRatio)) });
-      applyOv(rightSector, { max: Math.round(newRight), min: Math.max(0, Math.round(newRight * rRatio)) });
-    };
-
-    const onUp = () => {
-      dragRef.current = null;
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  };
-
-  let cumPct = 0;
   return (
     <div style={{ background: D.card, border: `1px solid ${D.border}`, borderRadius: 10, padding: '14px 16px', marginBottom: 16 }}>
       <p style={{ fontFamily: D.mono, fontSize: 11, fontWeight: 700, color: D.sub, letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: 10 }}>
-        Sector Target Allocation — drag dividers to adjust
+        Sector Allocation vs Cap
       </p>
-      <div ref={containerRef} style={{ position: 'relative', height: 40, display: 'flex', borderRadius: 6, overflow: 'visible', userSelect: 'none' }}>
-        {activeSectors.map((sector, i) => {
-          const target = getTarget(sector);
-          const widthPct = (maxes[i] / totalMax) * 100;
-          const leftPct = cumPct;
-          cumPct += widthPct;
-          const hex = colors[sector] ?? '#6b7280';
-          const r = parseInt(hex.slice(1, 3), 16);
-          const g = parseInt(hex.slice(3, 5), 16);
-          const b = parseInt(hex.slice(5, 7), 16);
+      <div style={{ position: 'relative', height: 40, display: 'flex', borderRadius: 6, overflow: 'hidden', userSelect: 'none' }}>
+        {rows.map((r, i) => {
+          const widthPct = (r.pct / total) * 100;
+          const over = r.cap != null && r.pct > r.cap;
+          // Sector colour always wins, matching StaticAssetBar — a breach is shown
+          // additively (red underline + ⚠) so the sector stays identifiable.
+          const hex = colors[r.sector] ?? '#6b7280';
+          const cr = parseInt(hex.slice(1, 3), 16);
+          const cg = parseInt(hex.slice(3, 5), 16);
+          const cb = parseInt(hex.slice(5, 7), 16);
           return (
-            <React.Fragment key={sector}>
-              <div
-                style={{
-                  position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  overflow: 'hidden', width: `${widthPct}%`,
-                  background: `rgba(${r}, ${g}, ${b}, 0.1)`,
-                  border: `1px solid rgba(${r}, ${g}, ${b}, 0.35)`,
-                  borderRadius: i === 0 ? '6px 0 0 6px' : i === activeSectors.length - 1 ? '0 6px 6px 0' : undefined,
-                }}
-              >
-                <div style={{ width: '100%', overflow: 'hidden', textAlign: 'center', padding: '0 4px', lineHeight: 1.3 }}>
-                  <div style={{ color: hex, fontSize: 10, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sector}</div>
-                  <div style={{ color: hex, fontSize: 10, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: 0.8 }}>{target?.min}–{target?.max}%</div>
+            <div
+              key={r.sector}
+              title={`${r.sector} — ${r.pct.toFixed(1)}%${r.cap != null ? ` of ${r.cap}% cap${over ? ' (over)' : ''}` : ' (no cap set)'}`}
+              style={{
+                position: 'relative',
+                display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+                width: `${widthPct}%`,
+                background: `rgba(${cr}, ${cg}, ${cb}, 0.1)`,
+                border: `1px solid rgba(${cr}, ${cg}, ${cb}, 0.35)`,
+                borderRadius: i === 0 ? '6px 0 0 6px' : i === rows.length - 1 ? '0 6px 6px 0' : undefined,
+              }}
+            >
+              <div style={{ width: '100%', overflow: 'hidden', textAlign: 'center', padding: '0 4px', lineHeight: 1.3 }}>
+                <div style={{ color: hex, fontSize: 10, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.sector}</div>
+                <div style={{ color: hex, fontSize: 10, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: 0.8 }}>
+                  {over && <span style={{ color: D.red, marginRight: 2 }}>⚠</span>}
+                  {r.pct.toFixed(1)}{r.cap != null ? ` / ${r.cap}` : ''}%
                 </div>
               </div>
-              {i < activeSectors.length - 1 && (
-                <div
-                  style={{ position: 'absolute', top: 0, bottom: 0, width: 12, cursor: 'col-resize', zIndex: 10, display: 'flex', alignItems: 'center', justifyContent: 'center', left: `calc(${leftPct + widthPct}% - 6px)` }}
-                  onMouseDown={e => handleMouseDown(e, i)}
-                >
-                  <div style={{ width: 2, height: '100%', background: 'rgba(255,255,255,0.15)' }} />
-                </div>
+              {over && (
+                <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, background: D.red }} />
               )}
-            </React.Fragment>
+            </div>
           );
         })}
       </div>
       <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, marginTop: 8 }}>
-        Drag dividers to adjust target ranges. Min scales proportionally.
+        Width is actual share of sleeve. A red underline marks a sector over its cap; edit caps on the sector card.
       </p>
     </div>
   );
@@ -425,18 +432,18 @@ function subColor(name: string, idx: number) {
   return SUBSECTOR_COLORS[name] ?? SUB_FALLBACK[idx % SUB_FALLBACK.length];
 }
 
-const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors = {}, symbolMomentum5 = {}, symbolMomentum20 = {}, showAll = false }) => {
+const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors = {}, symbolMomentum5 = {}, symbolMomentum20 = {}, symbolAccountShares = {}, showAll = false }) => {
   const [tableOpen,       setTableOpen]       = useState(false);
   const [editSymbol,      setEditSymbol]       = useState<string | null>(null);
   const [editSectorName,  setEditSectorName]   = useState<string | null>(null);
-  const [overrides,       setOverrides]        = useState<OverrideMap>(loadOverrides);
+  const [overrides,       setOverrides]        = useState<OverrideMap>(() => loadFrameworkOverrides());
   const [sectorOverrides, setSectorOverrides]  = useState<Record<string, SectorOverride>>(loadSectorOverrides);
   const [locks,           setLocks]           = useState<Set<string>>(loadLocks);
   const [view,            setView]            = useState<'allocation' | 'pnl' | 'buys'>('allocation');
   const [pieOpenSector,   setPieOpenSector]   = useState<string | null>(null);
 
   useEffect(() => {
-    const handler = () => setOverrides(loadOverrides());
+    const handler = () => setOverrides(loadFrameworkOverrides());
     window.addEventListener('investment-dashboard:targets-wrote-framework', handler);
     return () => window.removeEventListener('investment-dashboard:targets-wrote-framework', handler);
   }, []);
@@ -444,7 +451,7 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
   const applySectorOverride = useCallback((sector: string, ov: Partial<SectorOverride>) => {
     setSectorOverrides(prev => {
       const next = { ...prev, [sector]: { ...prev[sector], ...ov } };
-      localStorage.setItem(SECTOR_OV_KEY, JSON.stringify(next));
+      persistSetting(SECTOR_OV_KEY, next);
       return next;
     });
   }, []);
@@ -452,111 +459,109 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
   const getEffTarget = useCallback((sector: string) =>
     getEffectiveSectorTarget(sector, sectorOverrides), [sectorOverrides]);
 
+  // Writes go through utils/framework so PriceTargetsCard and this view can
+  // never clobber each other; the price-target side effects stay here because
+  // they need the position's cost basis.
+  const dropPriceTarget = useCallback((symbol: string) => {
+    const targets = loadPriceTargets();
+    if (!(symbol in targets)) return;
+    const rest = { ...targets };
+    delete rest[symbol];
+    persistSetting(TARGETS_KEY, rest);
+    window.dispatchEvent(new CustomEvent('investment-dashboard:framework-wrote-targets'));
+  }, []);
+
   const applyOverride = useCallback((symbol: string, change: PositionOverride) => {
     const pos = positions.find(p => p.symbol === symbol);
+    const prevOv = loadFrameworkOverrides()[symbol] as PositionOverride | undefined;
+    const next = writeFrameworkOverride(symbol, change) as OverrideMap;
+    setOverrides(next);
 
-    setOverrides(prev => {
-      const prevOv = prev[symbol];
-      const next = { ...prev, [symbol]: { ...prev[symbol], ...change } };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    const newOv = next[symbol];
+    const ec = newOv?.exitCondition;
+    const hadSellPnl = prevOv?.verdict === 'sell' && prevOv?.exitCondition?.type === 'pnl' && prevOv?.exitCondition?.pnlPct != null;
+    const hasExitPnl = newOv?.verdict === 'sell' && ec?.type === 'pnl';
 
-      const newOv = next[symbol];
-      const ec = newOv?.exitCondition;
-      const hadSellPnl = prevOv?.verdict === 'sell' && prevOv?.exitCondition?.type === 'pnl' && prevOv?.exitCondition?.pnlPct != null;
-      const hasExitPnl = newOv?.verdict === 'sell' && ec?.type === 'pnl';
-
-      if (hasExitPnl) {
-        const avgPrice = pos?.averagePrice;
-        if (avgPrice && avgPrice > 0) {
-          let pnlPct = ec!.pnlPct;
-          if (ec!.breakeven && (pos!.totalCost ?? 0) > 0) {
-            pnlPct = -((pos!.realizedPnL ?? 0) / pos!.totalCost) * 100;
-          }
-          if (pnlPct != null && !isNaN(pnlPct)) {
-            const impliedPrice = avgPrice * (1 + pnlPct / 100);
-            const targets = loadPriceTargets();
-            localStorage.setItem(TARGETS_KEY, JSON.stringify({ ...targets, [symbol]: impliedPrice }));
-            window.dispatchEvent(new CustomEvent('investment-dashboard:framework-wrote-targets'));
-          }
+    if (hasExitPnl) {
+      const avgPrice = pos?.averagePrice;
+      if (avgPrice && avgPrice > 0) {
+        let pnlPct = ec!.pnlPct;
+        if (ec!.breakeven && (pos!.totalCost ?? 0) > 0) {
+          pnlPct = -((pos!.realizedPnL ?? 0) / pos!.totalCost) * 100;
         }
-      } else if (hadSellPnl && !hasExitPnl) {
-        const targets = loadPriceTargets();
-        if (symbol in targets) {
-          const rest = { ...targets };
-          delete rest[symbol];
-          localStorage.setItem(TARGETS_KEY, JSON.stringify(rest));
+        if (pnlPct != null && !isNaN(pnlPct)) {
+          const impliedPrice = avgPrice * (1 + pnlPct / 100);
+          const targets = loadPriceTargets();
+          persistSetting(TARGETS_KEY, { ...targets, [symbol]: impliedPrice });
           window.dispatchEvent(new CustomEvent('investment-dashboard:framework-wrote-targets'));
         }
       }
-
-      return next;
-    });
-  }, [positions]);
+    } else if (hadSellPnl && !hasExitPnl) {
+      dropPriceTarget(symbol);
+    }
+  }, [positions, dropPriceTarget]);
 
   const clearOverride = useCallback((symbol: string) => {
-    setOverrides(prev => {
-      const prevOv = prev[symbol];
-      const next = { ...prev }; delete next[symbol];
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-
-      if (prevOv?.verdict === 'sell') {
-        const targets = loadPriceTargets();
-        if (symbol in targets) {
-          const rest = { ...targets };
-          delete rest[symbol];
-          localStorage.setItem(TARGETS_KEY, JSON.stringify(rest));
-          window.dispatchEvent(new CustomEvent('investment-dashboard:framework-wrote-targets'));
-        }
-      }
-
-      return next;
-    });
-  }, []);
+    const prevOv = loadFrameworkOverrides()[symbol] as PositionOverride | undefined;
+    setOverrides(clearFrameworkOverride(symbol) as OverrideMap);
+    if (prevOv?.verdict === 'sell') dropPriceTarget(symbol);
+  }, [dropPriceTarget]);
 
   const toggleLock = useCallback((symbol: string) => {
     setLocks(prev => {
       const next = new Set(prev);
       if (next.has(symbol)) next.delete(symbol); else next.add(symbol);
-      localStorage.setItem(LOCKS_KEY, JSON.stringify(Array.from(next)));
+      persistSetting(LOCKS_KEY, Array.from(next));
       return next;
     });
   }, []);
 
   const resetAll = useCallback(() => {
-    localStorage.removeItem(STORAGE_KEY);
-    setOverrides({});
+    setOverrides(clearAllFrameworkOverrides() as OverrideMap);
   }, []);
 
-  const effectiveRoles = useMemo<Record<string, PositionFramework>>(() => {
-    const result: Record<string, PositionFramework> = {};
-    for (const [sym, base] of Object.entries(POSITION_ROLES)) {
-      result[sym] = resolvePosition(base, overrides[sym]);
-    }
-    for (const [sym, ov] of Object.entries(overrides)) {
-      if (!(sym in result) && ov.role) {
-        const rule = SIZING_RULES[ov.role];
-        result[sym] = {
-          sector: ov.sector ?? 'Unknown',
-          role: ov.role,
-          targetMin: rule.min,
-          targetMax: rule.max,
-          verdict: ov.verdict === null ? undefined : ov.verdict,
-          buildTarget: ov.buildTarget ?? undefined,
-        };
-      }
+  const effectiveRoles = useMemo<Record<string, ResolvedPosition>>(() => {
+    const result: Record<string, ResolvedPosition> = {};
+    // Seeded symbols first, then override-only ones; resolveFramework returns
+    // null for an override that was never classified, which is what drops it.
+    const symbols = Object.keys(POSITION_SEEDS).concat(Object.keys(overrides));
+    for (const sym of symbols) {
+      if (result[sym]) continue;
+      if (isFrameworkExcluded(sym)) continue;   // crypto coins, temporarily out of scope
+      const fw = resolveFramework(sym, overrides);
+      if (fw) result[sym] = fw;
     }
     return result;
   }, [overrides]);
 
-  const { sleeveValue, sectorData, orderedSectors, roleSummary, keepCount, exitCount, unassignedCount } = useMemo(() => {
+  const { sleeveValue, accountSplit, unattributed, sectorData, orderedSectors, roleSummary, keepCount, exitCount, unassignedCount, reviewDueCount } = useMemo(() => {
     const heldBySymbol: Record<string, SlimPosition> = {};
     for (const p of positions) {
-      if ((showAll ? (p.shares ?? 0) >= 0 : (p.shares > 0.001 && p.marketValue > 0)) && p.type !== 'c') heldBySymbol[p.symbol] = p;
+      if (isHeld(p, showAll) && p.type !== 'c') heldBySymbol[p.symbol] = p;
     }
 
-    const sleeveValue = Object.keys(heldBySymbol)
-      .filter(sym => heldBySymbol[sym].type !== 'c' && !effectiveRoles[sym]?.excludeFromSleeve)
-      .reduce((sum, sym) => sum + heldBySymbol[sym].marketValue, 0);
+    // Shared with the trim card so the two can never disagree about the denominator
+    const inSleeve = sleeveMembers(Object.values(heldBySymbol), effectiveRoles, showAll).map(p => p.symbol);
+
+    const sleeveValue = sleeveValueOf(Object.values(heldBySymbol), effectiveRoles, showAll);
+
+    // Sleeve value split by account, over exactly the sleeve set — so index funds
+    // (recurring, never in `positions`), crypto and excluded ETFs are all out, and
+    // the parts reconcile to sleeveValue rather than to the whole book.
+    const accountSplit: Record<string, number> = {};
+    for (const a of ACCOUNTS) accountSplit[a.key] = 0;
+    let unattributed = 0;
+    for (const sym of inSleeve) {
+      const mv = heldBySymbol[sym].marketValue;
+      const dist = symbolAccountShares[sym];
+      const totalShares = dist
+        ? ACCOUNTS.reduce((t, a) => t + Math.max(0, dist[a.key] ?? 0), 0)
+        : 0;
+      if (!dist || totalShares <= 0) { unattributed += mv; continue; }
+      for (const a of ACCOUNTS) {
+        accountSplit[a.key] += mv * (Math.max(0, dist[a.key] ?? 0) / totalShares);
+      }
+    }
 
     const buildPD = (sym: string): PositionData => {
       const p   = heldBySymbol[sym];
@@ -582,32 +587,35 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
           const aE = a.status === 'sell' || a.status === 'decide';
           const bE = b.status === 'sell' || b.status === 'decide';
           if (aE !== bE) return aE ? 1 : -1;
-          return (a.fw ? ROLE_ORDER[a.fw.role] : 3) - (b.fw ? ROLE_ORDER[b.fw.role] : 3);
+          return rankOf(a.fw) - rankOf(b.fw);
         });
       const sectorPct = sPs.filter(p => !p.isExcluded && p.status !== 'unassigned').reduce((sum, p) => sum + p.currentPct, 0);
       sectorData[sector] = { positions: sPs, sectorPct };
     }
 
-    const roleSummary: Record<PositionRole, { count: number; pct: number; targetMinSum: number; targetMaxSum: number }> = {
-      Anchor:      { count: 0, pct: 0, targetMinSum: 0, targetMaxSum: 0 },
-      Supporting:  { count: 0, pct: 0, targetMinSum: 0, targetMaxSum: 0 },
-      Speculative: { count: 0, pct: 0, targetMinSum: 0, targetMaxSum: 0 },
+    // Queue is tracked alongside the two tiers but is deliberately not one.
+    const roleSummary: Record<PositionRole | 'queue' | 'exiting', { count: number; pct: number; value: number }> = {
+      Anchor:      { count: 0, pct: 0, value: 0 },
+      Speculative: { count: 0, pct: 0, value: 0 },
+      queue:       { count: 0, pct: 0, value: 0 },
+      exiting:     { count: 0, pct: 0, value: 0 },
     };
     for (const p of positionDataHeld) {
-      if (p.fw && p.status !== 'sell' && p.status !== 'decide' && !p.isExcluded) {
-        roleSummary[p.fw.role].count++;
-        roleSummary[p.fw.role].pct += p.currentPct;
-        roleSummary[p.fw.role].targetMinSum += p.fw.targetMin;
-        roleSummary[p.fw.role].targetMaxSum += p.fw.targetMax;
-      }
+      if (!p.fw || p.isExcluded) continue;
+      const exiting = p.status === 'sell' || p.status === 'decide';
+      const bucket = exiting ? 'exiting' : (p.fw.role ?? 'queue');
+      roleSummary[bucket].count++;
+      roleSummary[bucket].pct += p.currentPct;
+      roleSummary[bucket].value += p.marketValue;
     }
 
     const keepCount       = positionDataHeld.filter(p => p.status !== 'sell' && p.status !== 'decide' && p.status !== 'unassigned').length;
     const exitCount       = positionDataHeld.filter(p => p.status === 'sell' || p.status === 'decide').length;
     const unassignedCount = positionDataHeld.filter(p => p.status === 'unassigned').length;
+    const reviewDueCount  = positionDataHeld.filter(p => p.status === 'queued' && isPastReview(p.fw?.reviewBy)).length;
 
-    return { sleeveValue, sectorData, orderedSectors, roleSummary, keepCount, exitCount, unassignedCount };
-  }, [positions, effectiveRoles, overrides, showAll]);
+    return { sleeveValue, accountSplit, unattributed, sectorData, orderedSectors, roleSummary, keepCount, exitCount, unassignedCount, reviewDueCount };
+  }, [positions, effectiveRoles, overrides, showAll, symbolAccountShares]);
 
   const allPositionsForTable = useMemo(() => {
     const heldBySymbol: Record<string, SlimPosition> = {};
@@ -624,7 +632,7 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
       const isExcluded  = p?.type === 'c' || !!fw.excludeFromSleeve;
       const currentPct  = held && !isExcluded && sv > 0 ? (p!.marketValue / sv) * 100 : 0;
       const sector = overrides[sym]?.sector ?? p?.sector ?? fw.sector;
-      return { symbol: sym, sector, marketValue: p?.marketValue ?? 0, currentPct, isExcluded, fw: fw as PositionFramework | null, status: getPositionStatus(currentPct, fw, held) };
+      return { symbol: sym, sector, marketValue: p?.marketValue ?? 0, currentPct, isExcluded, fw: fw as ResolvedPosition | null, status: getPositionStatus(currentPct, fw, held) };
     });
 
     const unassigned = Object.keys(heldBySymbol)
@@ -634,7 +642,7 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
         const isExcluded = p.type === 'c';
         const currentPct = !isExcluded && sv > 0 ? (p.marketValue / sv) * 100 : 0;
         const sector = overrides[sym]?.sector ?? p.sector ?? 'Unknown';
-        return { symbol: sym, sector, marketValue: p.marketValue, currentPct, isExcluded, fw: null as PositionFramework | null, status: 'unassigned' as PositionStatus };
+        return { symbol: sym, sector, marketValue: p.marketValue, currentPct, isExcluded, fw: null as ResolvedPosition | null, status: 'unassigned' as PositionStatus };
       });
 
     return [...fromFramework, ...unassigned].sort((a, b) => {
@@ -648,7 +656,7 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
         if (ai === -1 && bi === -1) return a.sector.localeCompare(b.sector);
         return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
       }
-      return (a.fw ? ROLE_ORDER[a.fw.role] : 3) - (b.fw ? ROLE_ORDER[b.fw.role] : 3);
+      return rankOf(a.fw) - rankOf(b.fw);
     });
   }, [positions, effectiveRoles, overrides, showAll]);
 
@@ -664,8 +672,20 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
     ? (overrides[editSymbol]?.sector ?? positions.find(p => p.symbol === editSymbol)?.sector ?? editFw?.sector ?? 'Unknown')
     : null;
 
+  const symbolAccounts = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const [sym, dist] of Object.entries(symbolAccountShares)) {
+      const keys = accountKeysForSymbol(dist);
+      if (keys.length) map[sym] = keys;
+    }
+    return map;
+  }, [symbolAccountShares]);
+
   const fmtPct = (n: number) => `${n.toFixed(1)}%`;
   const fmtCAD = (n: number) => `$${Math.round(n).toLocaleString()}`;
+
+  /** What the sleeve becomes once the sell/decide queue is actually sold. */
+  const postExitSleeve = sleeveValue - roleSummary.exiting.value;
 
   const renderSectorCard = (sector: string) => {
     const entry = sectorData[sector];
@@ -674,27 +694,25 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
 
     const target    = getEffTarget(sector);
     const isExitSector = !!target?.exitSector;
-    const hasTarget    = !!target && !isExitSector;
+    const hasTarget    = target?.cap != null && !isExitSector;
 
-    const isFrameworkSector = sector in SECTOR_TARGETS;
+    const isFrameworkSector = sector in SECTOR_POLICIES;
     if (!isFrameworkSector && sPs.length === 0) return null;
 
     const sectorDollar = sPs.filter(p => !p.isExcluded).reduce((s, p) => s + p.marketValue, 0);
 
-    const posMinSum = sPs
-      .filter(p => !p.isExcluded && p.fw && p.status !== 'sell' && p.status !== 'unassigned')
-      .reduce((sum, p) => sum + (p.fw!.targetMin), 0);
-    const hasConflict = hasTarget && posMinSum > target!.max;
+    // The old check summed position minimums against the sector max; position
+    // minimums no longer exist, and what binds now (anchor count vs sleeve floor)
+    // is portfolio-level, so it lives on the Anchor stat card instead.
     const SectorIcon   = SECTOR_ICONS[sector] ?? null;
     const sectorColor  = SECTOR_COLORS[sector];
 
-    const barMax    = hasTarget ? Math.max(target!.max, sectorPct, 0.01) : Math.max(sectorPct, 0.01);
-    const redPct    = hasTarget ? (target!.min  / barMax) * 100 : 0;
-    const greenPct  = hasTarget ? ((target!.max - target!.min) / barMax) * 100 : 0;
-    const overPct   = hasTarget && sectorPct > target!.max
-      ? ((sectorPct - target!.max) / barMax) * 100
-      : 0;
-    const overColor = target?.intentionalOW ? '#7c3aed' : '#b45309';
+    // Zone bar: green up to the cap, red beyond it. No "below minimum" zone.
+    const cap       = target?.cap ?? 0;
+    const barMax    = hasTarget ? Math.max(cap, sectorPct, 0.01) : Math.max(sectorPct, 0.01);
+    const greenPct  = hasTarget ? (cap / barMax) * 100 : 0;
+    const overPct   = hasTarget && sectorPct > cap ? ((sectorPct - cap) / barMax) * 100 : 0;
+    const overColor = '#b45309';
     const blueFill  = Math.min((sectorPct / barMax) * 100, 100);
 
     const subsectorTotals: Record<string, { value: number; symbols: string[] }> = {};
@@ -733,14 +751,17 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
             </div>
             {hasTarget && (
               <p style={{ fontFamily: D.mono, fontSize: 10, color: D.sub, marginTop: 2 }}>
-                Target {target!.min}–{target!.max}%
-                {target?.intentionalOW && <span style={{ marginLeft: 4, color: D.violet }}>· Intentional OW</span>}
+                Cap ≤{target!.cap}%
+                {target?.reviewBy && <span style={{ marginLeft: 4, color: D.dim }}>· review {target.reviewBy}</span>}
               </p>
             )}
+            {!hasTarget && !isExitSector && (
+              <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, marginTop: 2 }}>No cap set</p>
+            )}
             {isExitSector && <p style={{ fontFamily: D.mono, fontSize: 10, color: D.red, marginTop: 2 }}>Exit zone</p>}
-            {hasConflict && (
-              <p style={{ fontFamily: D.mono, fontSize: 10, color: D.yellow, marginTop: 2 }} title={`Position minimums sum to ${posMinSum.toFixed(1)}% vs sector max ${target!.max}%`}>
-                ⚠ mins ({posMinSum.toFixed(0)}%) exceed max ({target!.max}%)
+            {hasTarget && sectorPct > target!.cap! && (
+              <p style={{ fontFamily: D.mono, fontSize: 10, color: D.yellow, marginTop: 2 }}>
+                ⚠ {sectorPct.toFixed(1)}% over {target!.cap}% cap
               </p>
             )}
           </div>
@@ -820,14 +841,12 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
             </div>
             {/* Zone bar */}
             <div style={{ height: 8, borderRadius: 3, overflow: 'hidden', display: 'flex' }}>
-              <div style={{ width: `${redPct}%`, background: '#7f1d1d', flexShrink: 0 }} />
               <div style={{ width: `${greenPct}%`, background: '#14532d', flexShrink: 0 }} />
               {overPct > 0 && <div style={{ width: `${overPct}%`, background: overColor, flexShrink: 0 }} />}
             </div>
             {/* Tick labels */}
             <div style={{ position: 'relative', height: 14, marginTop: 2 }}>
-              <span style={{ position: 'absolute', fontFamily: D.mono, fontSize: 9, color: D.dim, transform: 'translateX(-50%)', left: `${redPct}%` }}>{target!.min}%</span>
-              <span style={{ position: 'absolute', fontFamily: D.mono, fontSize: 9, color: D.dim, transform: 'translateX(-50%)', left: `${redPct + greenPct}%` }}>{target!.max}%</span>
+              <span style={{ position: 'absolute', fontFamily: D.mono, fontSize: 9, color: D.dim, transform: 'translateX(-50%)', left: `${greenPct}%` }}>{target!.cap}%</span>
             </div>
           </div>
         )}
@@ -872,13 +891,9 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
                     >
                       <td style={{ padding: '3px 6px 3px 0' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                          {p.fw
-                            ? <span style={{ flexShrink: 0, color: SIZING_RULES[p.fw.role].color }}>{ROLE_ICONS[p.fw.role]}</span>
-                            : <span style={{ flexShrink: 0, color: D.dimmer }}>○</span>
-                          }
+                          <span style={{ flexShrink: 0, color: roleGlyph(p.fw).color }}>{roleGlyph(p.fw).icon}</span>
                           <span style={{ fontWeight: 600, color: isUnassigned ? D.dim : D.text, fontFamily: D.mono, fontSize: 11 }}>{p.symbol}</span>
                           {locks.has(p.symbol) && <Lock size={9} style={{ color: '#f59e0b', flexShrink: 0 }} />}
-                          {overrides[p.symbol] && <span style={{ width: 6, height: 6, borderRadius: '50%', background: D.indigo, flexShrink: 0 }} />}
                         </div>
                       </td>
                       <td style={{ padding: '3px 0 3px 8px', textAlign: 'right', fontFamily: D.mono, whiteSpace: 'nowrap', color: curColor }}>{fmtPrice(cur)}</td>
@@ -926,13 +941,9 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
                     <tr onClick={() => setEditSymbol(p.symbol)} title="Click to assign role, sector, or verdict" style={{ cursor: 'pointer', opacity: isUnassigned ? 0.5 : 1, background: locks.has(p.symbol) ? 'rgba(245,158,11,0.05)' : 'transparent' }}>
                       <td style={{ padding: '3px 6px 3px 0' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                          {p.fw
-                            ? <span style={{ flexShrink: 0, color: SIZING_RULES[p.fw.role].color }}>{ROLE_ICONS[p.fw.role]}</span>
-                            : <span style={{ flexShrink: 0, color: D.dimmer }}>○</span>
-                          }
+                          <span style={{ flexShrink: 0, color: roleGlyph(p.fw).color }}>{roleGlyph(p.fw).icon}</span>
                           <span style={{ fontWeight: 600, color: isUnassigned ? D.dim : D.text, fontFamily: D.mono, fontSize: 11 }}>{p.symbol}</span>
                           {locks.has(p.symbol) && <Lock size={9} style={{ color: '#f59e0b', flexShrink: 0 }} />}
-                          {overrides[p.symbol] && <span style={{ width: 6, height: 6, borderRadius: '50%', background: D.indigo, flexShrink: 0 }} />}
                         </div>
                       </td>
                       <td style={{ padding: '3px 0 3px 8px', textAlign: 'right', fontFamily: D.mono, whiteSpace: 'nowrap', color: unrlzd > 500 ? D.blue : uPos ? D.green : D.red }}>
@@ -973,13 +984,10 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
                     onMouseLeave={e => { e.currentTarget.style.background = locks.has(p.symbol) ? 'rgba(245,158,11,0.05)' : 'none'; }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-                      {p.fw
-                        ? <span style={{ fontSize: 11, flexShrink: 0, color: SIZING_RULES[p.fw.role].color }}>{ROLE_ICONS[p.fw.role]}</span>
-                        : <span style={{ fontSize: 11, flexShrink: 0, color: D.dimmer }}>○</span>
-                      }
+                      <span style={{ fontSize: 11, flexShrink: 0, color: roleGlyph(p.fw).color }}>{roleGlyph(p.fw).icon}</span>
                       <span style={{ fontWeight: 600, fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: isUnassigned ? D.dim : D.text, fontFamily: D.mono }}>{p.symbol}</span>
+                      <AccountDots accounts={symbolAccounts[p.symbol]} />
                       {locks.has(p.symbol) && <Lock size={9} style={{ color: '#f59e0b', flexShrink: 0 }} />}
-                      {overrides[p.symbol] && <span style={{ width: 6, height: 6, borderRadius: '50%', background: D.indigo, flexShrink: 0 }} />}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                       <span style={{ fontFamily: D.mono, fontSize: 10, color: D.dim }}>
@@ -988,7 +996,7 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
                       </span>
                       <span style={{ fontFamily: D.mono, fontSize: 10, padding: '2px 6px', borderRadius: 3, fontWeight: 600, ...STATUS_BADGE[p.status].style }}>
                         {p.status === 'sell'
-                          ? fmtExitLabel(overrides[p.symbol]?.exitCondition)
+                          ? fmtExitLabel(p.fw?.exitCondition)
                           : (p.status === 'building' || p.status === 'trimming') && p.fw?.buildTarget
                             ? `${STATUS_BADGE[p.status].label} → ${p.fw.buildTarget}%`
                             : STATUS_BADGE[p.status].label}
@@ -1006,14 +1014,12 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
 
   const editSectorTarget = editSectorName ? getEffTarget(editSectorName) : null;
 
-  const commitSectorRange = useCallback((sector: string, minStr: string, maxStr: string) => {
-    const min = parseFloat(minStr);
-    const max = parseFloat(maxStr);
-    if (!isNaN(min) && !isNaN(max) && max >= min) {
-      const ov: SectorOverride = { min, max };
-      if (max > 0) ov.exitSector = false;
-      applySectorOverride(sector, ov);
-    }
+  const commitSectorCap = useCallback((sector: string, capStr: string) => {
+    const cap = parseFloat(capStr);
+    if (isNaN(cap) || cap < 0) return;
+    const ov: SectorOverride = { cap };
+    if (cap > 0) ov.exitSector = false;
+    applySectorOverride(sector, ov);
   }, [applySectorOverride]);
 
   // ── input style helper ─────────────────────────────────────────────────
@@ -1055,24 +1061,109 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
 
       {/* A. Overview stat cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 10, marginBottom: 16 }}>
-        {(['Anchor', 'Supporting', 'Speculative'] as PositionRole[]).map(role => {
-          const { count, pct } = roleSummary[role];
-          const rule = SIZING_RULES[role];
+        {(['Anchor', 'Speculative'] as PositionRole[]).map(role => {
+          const { count, pct, value } = roleSummary[role];
+          const tier = ROLE_TIERS[role];
+          const { floor, cap } = tier.sleeve;
+          // The gap to the binding constraint, in dollars — the number that says
+          // how much actually has to move, which a percentage never does.
+          const targetPct = floor ?? cap;
+          const gapDollars = targetPct != null ? (targetPct / 100) * sleeveValue - value : 0;
+          // Exiting positions sit in the denominator, so today's percentage is
+          // measured against capital already earmarked to leave. This is where
+          // the tier lands once those sales clear.
+          const postPct = postExitSleeve > 0 ? (value / postExitSleeve) * 100 : 0;
+          const postBreach = (floor != null && postPct < floor) || (cap != null && postPct > cap);
+          const breach = (floor != null && pct < floor) || (cap != null && pct > cap);
+          const maxCount = maxPositionsInTier(role);
+          const minCount = role === 'Anchor' ? minAnchorsNeeded() : null;
+          const countBreach = (maxCount != null && count > maxCount) || (minCount != null && count > 0 && count < minCount);
           return (
-            <div key={role} style={{ background: D.inner, border: `1px solid ${D.border}`, borderRadius: 8, padding: '12px 14px' }}>
+            <div key={role} style={{ background: D.inner, border: `1px solid ${breach ? '#4a2a1a' : D.border}`, borderRadius: 8, padding: '12px 14px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                <span style={{ color: rule.color, fontSize: 16 }}>{ROLE_ICONS[role]}</span>
+                <span style={{ color: tier.color, fontSize: 16 }}>{tier.icon}</span>
                 <span style={{ fontFamily: D.mono, fontWeight: 700, color: D.sub, fontSize: 11 }}>{role}s</span>
               </div>
-              <p style={{ fontFamily: D.mono, fontSize: 22, fontWeight: 700, color: D.text, margin: 0 }}>{count}</p>
-              <p style={{ fontFamily: D.mono, fontSize: 11, color: D.dim, marginTop: 3 }}>{fmtPct(pct)} of sleeve</p>
-              <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginTop: 2 }}>
-                Target {ROLE_SLEEVE_TARGETS[role].min}–{ROLE_SLEEVE_TARGETS[role].max}%
+              <p style={{ fontFamily: D.mono, fontSize: 22, fontWeight: 700, color: countBreach ? D.yellow : D.text, margin: 0 }}>
+                {count}
+                {(maxCount != null || minCount != null) && (
+                  <span style={{ fontSize: 11, fontWeight: 400, color: D.dimmer, marginLeft: 6 }}>
+                    {minCount != null ? `min ${minCount}` : `max ${maxCount}`}
+                  </span>
+                )}
               </p>
-              <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginTop: 1 }}>{rule.min}–{rule.max}% per position</p>
+              <p style={{ fontFamily: D.mono, fontSize: 13, fontWeight: 700, color: tier.color, marginTop: 4 }}>
+                {fmtCAD(value)}
+                <span style={{ fontSize: 11, fontWeight: 400, color: breach ? D.yellow : D.dim, marginLeft: 6 }}>
+                  {fmtPct(pct)}
+                </span>
+              </p>
+              <p style={{ fontFamily: D.mono, fontSize: 10, color: breach ? D.yellow : D.dimmer, marginTop: 3 }}>
+                {floor != null ? `Floor ≥${floor}%` : cap != null ? `Ceiling ≤${cap}%` : 'No sleeve target'}
+                {targetPct != null && ` = ${fmtCAD((targetPct / 100) * sleeveValue)}`}
+                {breach && ' ⚠'}
+              </p>
+              {breach && targetPct != null && (
+                <p style={{ fontFamily: D.mono, fontSize: 10, color: D.yellow, marginTop: 1 }}>
+                  {gapDollars > 0 ? `${fmtCAD(gapDollars)} to buy` : `${fmtCAD(-gapDollars)} to trim`}
+                </p>
+              )}
+              {roleSummary.exiting.value > 0 && (
+                <p style={{ fontFamily: D.mono, fontSize: 10, color: postBreach ? D.dimmer : D.green, marginTop: 1 }}>
+                  after exits {fmtPct(postPct)}{!postBreach && ' ✓'}
+                </p>
+              )}
+              {/* Two named bounds rather than one range: the floor is a conviction
+                  test, the cap is a risk limit, and "8–15%" hid that difference. */}
+              <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginTop: 3 }}>
+                {tier.floorLabel} {tier.position.floor}% · {fmtCAD((tier.position.floor! / 100) * sleeveValue)}
+              </p>
+              <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginTop: 1 }}>
+                {tier.capLabel} {tier.position.cap}% · {fmtCAD((tier.position.cap! / 100) * sleeveValue)}
+              </p>
             </div>
           );
         })}
+        <div style={{ background: D.inner, border: `1px solid ${roleSummary.queue.pct > QUEUE_POLICY.sleeveCap ? '#4a2a1a' : D.border}`, borderRadius: 8, padding: '12px 14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+            <span style={{ color: QUEUE_POLICY.color, fontSize: 16 }}>{QUEUE_POLICY.icon}</span>
+            <span style={{ fontFamily: D.mono, fontWeight: 700, color: D.sub, fontSize: 11 }}>Review Queue</span>
+          </div>
+          <p style={{ fontFamily: D.mono, fontSize: 22, fontWeight: 700, color: D.text, margin: 0 }}>{roleSummary.queue.count}</p>
+          <p style={{ fontFamily: D.mono, fontSize: 13, fontWeight: 700, color: QUEUE_POLICY.color, marginTop: 4 }}>
+            {fmtCAD(roleSummary.queue.value)}
+            <span style={{ fontSize: 11, fontWeight: 400, color: roleSummary.queue.pct > QUEUE_POLICY.sleeveCap ? D.yellow : D.dim, marginLeft: 6 }}>
+              {fmtPct(roleSummary.queue.pct)}
+            </span>
+          </p>
+          <p style={{ fontFamily: D.mono, fontSize: 10, color: roleSummary.queue.pct > QUEUE_POLICY.sleeveCap ? D.yellow : D.dimmer, marginTop: 3 }}>
+            Cap ≤{QUEUE_POLICY.sleeveCap}% = {fmtCAD((QUEUE_POLICY.sleeveCap / 100) * sleeveValue)}
+          </p>
+          <p style={{ fontFamily: D.mono, fontSize: 10, color: reviewDueCount > 0 ? D.yellow : D.dimmer, marginTop: 2 }}>
+            {reviewDueCount > 0 ? `${reviewDueCount} past review date` : 'none past review'}
+          </p>
+          <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginTop: 1 }}>Not a tier — decide or exit</p>
+        </div>
+        {/* Exiting — not a tier either, but capital that is doing nothing for the
+            framework while it sits there. It is inside the sleeve denominator,
+            so without this card it is simply missing from the page. */}
+        <div style={{ background: '#150a0a', border: `1px solid ${roleSummary.exiting.value > 0 ? '#3a1515' : D.border}`, borderRadius: 8, padding: '12px 14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+            <span style={{ color: D.red, fontSize: 16 }}>✕</span>
+            <span style={{ fontFamily: D.mono, fontWeight: 700, color: D.sub, fontSize: 11 }}>Exiting</span>
+          </div>
+          <p style={{ fontFamily: D.mono, fontSize: 22, fontWeight: 700, color: D.text, margin: 0 }}>{roleSummary.exiting.count}</p>
+          <p style={{ fontFamily: D.mono, fontSize: 13, fontWeight: 700, color: D.red, marginTop: 4 }}>
+            {fmtCAD(roleSummary.exiting.value)}
+            <span style={{ fontSize: 11, fontWeight: 400, color: D.dim, marginLeft: 6 }}>
+              {fmtPct(roleSummary.exiting.pct)}
+            </span>
+          </p>
+          <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginTop: 3 }}>Tied up in unwanted names</p>
+          <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginTop: 1 }}>
+            Frees sleeve to {fmtCAD(postExitSleeve)}
+          </p>
+        </div>
         <div style={{ background: D.inner, border: `1px solid ${D.border}`, borderRadius: 8, padding: '12px 14px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
             <span style={{ color: D.dim, fontSize: 16 }}>◻</span>
@@ -1082,6 +1173,58 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
           <p style={{ fontFamily: D.mono, fontSize: 11, color: D.dim, marginTop: 3 }}>
             {keepCount} kept · {exitCount} to exit{unassignedCount > 0 ? ` · ${unassignedCount} unassigned` : ''}
           </p>
+          {/* Scale reference — every band on this page is a percentage, and a
+              percentage means nothing until you know what one is worth. */}
+          <div style={{ display: 'flex', gap: 10, marginTop: 6, paddingTop: 6, borderTop: `1px dashed ${D.border}` }}>
+            {[1, 5, 10].map(n => (
+              <div key={n}>
+                <div style={{ fontFamily: D.mono, fontSize: 9, color: D.dimmer, letterSpacing: '0.08em' }}>{n}%</div>
+                <div style={{ fontFamily: D.mono, fontSize: 11, fontWeight: 600, color: D.sub }}>
+                  {fmtCAD((n / 100) * sleeveValue)}
+                </div>
+              </div>
+            ))}
+          </div>
+          <p style={{ fontFamily: D.mono, fontSize: 10, color: keepCount > TOTAL_POSITION_CAP ? D.yellow : D.dimmer, marginTop: 2 }}>
+            {keepCount} positions · cap {TOTAL_POSITION_CAP}{keepCount > TOTAL_POSITION_CAP ? ' ⚠' : ''}
+          </p>
+
+          {/* Sleeve by account — the same position set the framework governs, so
+              index funds and crypto are excluded and the parts sum to the sleeve. */}
+          {sleeveValue > 0 && (
+            <div style={{ marginTop: 6, paddingTop: 6, borderTop: `1px dashed ${D.border}` }}>
+              <div style={{ fontFamily: D.mono, fontSize: 9, color: D.dimmer, letterSpacing: '0.1em', marginBottom: 5 }}>
+                BY ACCOUNT
+              </div>
+              <div style={{ display: 'flex', height: 5, borderRadius: 3, overflow: 'hidden', marginBottom: 6 }}>
+                {ACCOUNTS.filter(a => accountSplit[a.key] > 0).map(a => (
+                  <div
+                    key={a.key}
+                    title={`${a.label} — ${fmtCAD(accountSplit[a.key])}`}
+                    style={{ width: `${(accountSplit[a.key] / sleeveValue) * 100}%`, background: a.accent }}
+                  />
+                ))}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '3px 8px' }}>
+                {ACCOUNTS.filter(a => accountSplit[a.key] > 0).map(a => (
+                  <div key={a.key} style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                    <span style={{ width: 6, height: 6, borderRadius: 1.5, background: a.accent, border: `1px solid ${a.border}`, flexShrink: 0 }} />
+                    <span style={{ fontFamily: D.mono, fontSize: 10, color: D.sub, flexShrink: 0 }}>{a.label}</span>
+                    <span style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, marginLeft: 'auto', whiteSpace: 'nowrap' }}>
+                      {fmtCAD(accountSplit[a.key])}
+                    </span>
+                  </div>
+                ))}
+                {unattributed > 0.5 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    <span style={{ width: 6, height: 6, borderRadius: 1.5, background: D.dimmer, flexShrink: 0 }} />
+                    <span style={{ fontFamily: D.mono, fontSize: 10, color: D.dim }}>Unknown</span>
+                    <span style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, marginLeft: 'auto' }}>{fmtCAD(unattributed)}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1090,11 +1233,11 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
         {orderedSectors.map(s => renderSectorCard(s))}
       </div>
 
-      {/* C. Draggable sector allocation bar */}
-      <DraggableAllocationBar
+      {/* C. Sector allocation vs cap */}
+      <SectorAllocationBar
         sectors={orderedSectors}
+        sectorData={sectorData}
         getTarget={getEffTarget}
-        applyOv={(sector, ov) => applySectorOverride(sector, ov)}
         colors={SECTOR_COLORS}
       />
 
@@ -1153,15 +1296,23 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
                         <td style={{ padding: '8px 14px', fontFamily: D.mono, fontWeight: 700, color: isUnassigned ? D.dim : D.text }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                             {p.symbol}
+                            <AccountDots accounts={symbolAccounts[p.symbol]} />
                             {locks.has(p.symbol) && <Lock size={9} style={{ color: '#f59e0b', flexShrink: 0 }} />}
-                            {overrides[p.symbol] && <span style={{ width: 6, height: 6, borderRadius: '50%', background: D.indigo, flexShrink: 0 }} />}
+                            {overrides[p.symbol] && (
+                              <span
+                                title="Differs from the committed seed in portfolio-framework.ts"
+                                style={{ width: 6, height: 6, borderRadius: '50%', background: D.indigo, flexShrink: 0 }}
+                              />
+                            )}
                           </div>
                         </td>
                         <td style={{ padding: '8px 14px', fontFamily: D.mono, color: D.dim, fontSize: 11 }}>{p.sector}</td>
                         <td style={{ padding: '8px 14px' }}>
-                          {p.fw
+                          {p.fw && p.fw.role
                             ? <span style={{ fontFamily: D.mono, fontSize: 10, padding: '2px 7px', borderRadius: 3, fontWeight: 700, ...ROLE_BADGE_STYLE[p.fw.role] }}>{ROLE_ICONS[p.fw.role]} {p.fw.role}</span>
-                            : <span style={{ color: D.dimmer, fontFamily: D.mono, fontSize: 11 }}>—</span>
+                            : p.fw
+                              ? <span style={{ fontFamily: D.mono, fontSize: 10, padding: '2px 7px', borderRadius: 3, fontWeight: 700, background: QUEUE_POLICY.bg, color: QUEUE_POLICY.color, border: `1px solid ${D.border}` }}>{QUEUE_POLICY.icon} Review</span>
+                              : <span style={{ color: D.dimmer, fontFamily: D.mono, fontSize: 11 }}>—</span>
                           }
                         </td>
                         <td style={{ padding: '8px 14px', textAlign: 'right', fontFamily: D.mono, color: D.sub }}>
@@ -1171,9 +1322,7 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
                           {p.marketValue > 0 ? fmtCAD(p.marketValue) : '—'}
                         </td>
                         <td style={{ padding: '8px 14px', textAlign: 'right', fontFamily: D.mono, color: D.dim, fontSize: 11 }}>
-                          {!p.fw || p.fw.verdict === 'sell' ? '—' : (p.fw.buildTarget
-                            ? `${p.fw.targetMin}–${p.fw.targetMax}% (→ ${p.fw.buildTarget}%)`
-                            : `${p.fw.targetMin}–${p.fw.targetMax}%`)}
+                          {bandLabel(p.fw)}
                         </td>
                         <td style={{ padding: '8px 14px' }}>
                           <span style={{ fontFamily: D.mono, fontSize: 10, padding: '2px 7px', borderRadius: 3, fontWeight: 600, ...STATUS_BADGE[p.status].style }}>
@@ -1230,25 +1379,51 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
             <div style={{ marginBottom: 20 }}>
               <p style={{ fontFamily: D.mono, fontSize: 10, fontWeight: 700, color: D.dim, letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: 8 }}>Role</p>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
-                {(['Anchor', 'Supporting', 'Speculative'] as PositionRole[]).map(role => {
-                  const rule = SIZING_RULES[role];
+                {(['Anchor', 'Speculative'] as PositionRole[]).map(role => {
+                  const tier = ROLE_TIERS[role];
                   const selected = editFw?.role === role;
                   return (
-                    <button key={role} onClick={() => applyOverride(editSymbol, { role })}
+                    <button
+                      key={role}
+                      onClick={() => applyOverride(editSymbol, { role, roleSince: new Date().toISOString(), reviewBy: null })}
                       style={{
-                        padding: '8px 4px', borderRadius: 8, fontFamily: D.mono, fontSize: 11, fontWeight: 700, cursor: 'pointer', border: `2px solid ${selected ? rule.color : D.border}`,
-                        background: selected ? rule.color + '22' : D.inner, color: selected ? rule.color : D.sub, transition: 'all 0.15s',
+                        padding: '8px 4px', borderRadius: 8, fontFamily: D.mono, fontSize: 11, fontWeight: 700, cursor: 'pointer', border: `2px solid ${selected ? tier.color : D.border}`,
+                        background: selected ? tier.color + '22' : D.inner, color: selected ? tier.color : D.sub, transition: 'all 0.15s',
                       }}
                     >
-                      <div style={{ fontSize: 16, marginBottom: 3 }}>{ROLE_ICONS[role]}</div>
-                      <div>{rule.label}</div>
+                      <div style={{ fontSize: 16, marginBottom: 3 }}>{tier.icon}</div>
+                      <div>{tier.label}</div>
                     </button>
                   );
                 })}
+                {/* The queue is a real destination, not the absence of a choice */}
+                <button
+                  onClick={() => applyOverride(editSymbol, { role: null, roleSince: new Date().toISOString(), reviewBy: defaultReviewBy() })}
+                  title="Park this position with a decision date"
+                  style={{
+                    padding: '8px 4px', borderRadius: 8, fontFamily: D.mono, fontSize: 11, fontWeight: 700, cursor: 'pointer',
+                    border: `2px solid ${editFw && editFw.role === null ? QUEUE_POLICY.color : D.border}`,
+                    background: editFw && editFw.role === null ? QUEUE_POLICY.bg : D.inner,
+                    color: editFw && editFw.role === null ? QUEUE_POLICY.color : D.sub, transition: 'all 0.15s',
+                  }}
+                >
+                  <div style={{ fontSize: 16, marginBottom: 3 }}>{QUEUE_POLICY.icon}</div>
+                  <div>Review</div>
+                </button>
               </div>
               <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, marginTop: 8 }}>
-                {editFw ? `Target: ${SIZING_RULES[editFw.role].min}–${SIZING_RULES[editFw.role].max}% of sleeve` : 'Select a role to assign a target range'}
+                {!editFw
+                  ? 'Select a role to assign a target range'
+                  : editFw.role === null
+                    ? `In review queue${editFw.reviewBy ? ` · decide by ${editFw.reviewBy}` : ''}`
+                    : `Target: ${bandLabel(editFw)} of sleeve`}
               </p>
+              {editFw && daysInTier(editFw.roleSince) != null && (
+                <p style={{ fontFamily: D.mono, fontSize: 10, color: isPastReview(editFw.reviewBy) ? D.yellow : D.dimmer, marginTop: 3 }}>
+                  {editFw.role === null ? 'Queued' : `In ${editFw.role}`} for {daysInTier(editFw.roleSince)}d
+                  {isPastReview(editFw.reviewBy) && ' · review overdue'}
+                </p>
+              )}
             </div>
 
             <div style={{ marginBottom: 20 }}>
@@ -1388,26 +1563,26 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
 
             {(() => {
               const t = editSectorTarget;
-              let minRef = String(t?.min ?? 0);
-              let maxRef = String(t?.max ?? 0);
+              let capRef = String(t?.cap ?? '');
               return (
                 <div style={{ marginBottom: 20 }}>
-                  <p style={{ fontFamily: D.mono, fontSize: 10, fontWeight: 700, color: D.dim, letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: 4 }}>Target Range (%)</p>
-                  <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginBottom: 12 }}>Changes apply when you leave each field</p>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  <p style={{ fontFamily: D.mono, fontSize: 10, fontWeight: 700, color: D.dim, letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: 4 }}>Cap (%)</p>
+                  <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dimmer, marginBottom: 12 }}>
+                    Ceiling only — no minimum, so you are never forced to own a sector. Applies when you leave the field.
+                  </p>
+                  <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12 }}>
                     <div style={{ flex: 1 }}>
-                      <label style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, display: 'block', marginBottom: 4 }}>Min</label>
-                      <input key={`${editSectorName}-min`} type="number" min="0" max="100" step="0.5" defaultValue={t?.min ?? 0}
-                        onChange={e => { minRef = e.target.value; }}
-                        onBlur={() => commitSectorRange(editSectorName!, minRef, maxRef)}
+                      <label style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, display: 'block', marginBottom: 4 }}>Max % of sleeve</label>
+                      <input key={`${editSectorName}-cap`} type="number" min="0" max="100" step="0.5" defaultValue={t?.cap ?? ''}
+                        placeholder="no cap"
+                        onChange={e => { capRef = e.target.value; }}
+                        onBlur={() => commitSectorCap(editSectorName!, capRef)}
                         style={{ ...inputSt }} />
                     </div>
-                    <span style={{ color: D.dimmer, marginTop: 18 }}>—</span>
                     <div style={{ flex: 1 }}>
-                      <label style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, display: 'block', marginBottom: 4 }}>Max</label>
-                      <input key={`${editSectorName}-max`} type="number" min="0" max="100" step="0.5" defaultValue={t?.max ?? 0}
-                        onChange={e => { maxRef = e.target.value; }}
-                        onBlur={() => commitSectorRange(editSectorName!, minRef, maxRef)}
+                      <label style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, display: 'block', marginBottom: 4 }}>Review by</label>
+                      <input key={`${editSectorName}-review`} type="date" defaultValue={t?.reviewBy ?? ''}
+                        onBlur={e => applySectorOverride(editSectorName!, { reviewBy: e.target.value || undefined })}
                         style={{ ...inputSt }} />
                     </div>
                   </div>
@@ -1429,20 +1604,9 @@ const FrameworkAllocationView: React.FC<Props> = ({ positions, symbolSubsectors 
                 </button>
               </div>
 
-              {!editSectorTarget?.exitSector && (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div>
-                    <p style={{ fontFamily: D.mono, fontSize: 12, fontWeight: 600, color: D.text, margin: 0 }}>Intentional Overweight</p>
-                    <p style={{ fontFamily: D.mono, fontSize: 10, color: D.dim, marginTop: 2 }}>Over-target shown in purple, not yellow</p>
-                  </div>
-                  <button
-                    onClick={() => applySectorOverride(editSectorName, { intentionalOW: !editSectorTarget?.intentionalOW })}
-                    style={{ position: 'relative', display: 'inline-flex', height: 20, width: 36, borderRadius: 10, border: 'none', cursor: 'pointer', background: editSectorTarget?.intentionalOW ? D.violet : D.dimmer, flexShrink: 0, transition: 'background 0.2s' }}
-                  >
-                    <span style={{ position: 'absolute', width: 14, height: 14, borderRadius: '50%', background: '#fff', top: 3, left: editSectorTarget?.intentionalOW ? 19 : 3, transition: 'left 0.2s' }} />
-                  </button>
-                </div>
-              )}
+              {/* "Intentional Overweight" is gone: a permanent flag that recolours a
+                  breach silences the signal instead of correcting the target. If a
+                  sector really belongs at 35%, the cap says 35% and carries a review date. */}
             </div>
 
             <button

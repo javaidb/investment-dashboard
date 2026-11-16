@@ -50,6 +50,66 @@ class PortfolioAssetDiscovery {
     }
   }
 
+  /**
+   * Symbols you hold now or have ever held — the set your own dashboard is about.
+   *
+   * Deliberately wider than getAllUniqueSymbolsFromPortfolios(), which filters to
+   * `quantity > 0` and so drops every position you have exited. Exited positions
+   * still need prices: their P&L history and realized-gain records are drawn from
+   * the same cache. Trades are the authority here, since a fully sold position
+   * can be absent from holdings entirely.
+   *
+   * Used to prioritise startup work — these are fetched before the screener and
+   * watchlist symbols, which nothing on the portfolio pages depends on.
+   */
+  getPortfolioSymbols() {
+    try {
+      if (!fs.existsSync(this.portfolioFile)) return [];
+
+      const portfolioData = JSON.parse(fs.readFileSync(this.portfolioFile, 'utf8'));
+      const symbols = new Set();
+
+      for (const value of Object.values(portfolioData)) {
+        const portfolio = value?.portfolio?.holdings ? value.portfolio : value;
+        if (!portfolio) continue;
+
+        // Any quantity, including zero — an exited position is still ours
+        for (const holding of portfolio.holdings || []) {
+          if (holding?.symbol) symbols.add(holding.symbol.toUpperCase());
+        }
+        for (const trade of portfolio.trades || []) {
+          if (trade?.symbol) symbols.add(trade.symbol.toUpperCase());
+        }
+      }
+
+      // Recurring investments are held too, but come from a config file rather
+      // than a brokerage CSV, so they appear in no holdings or trades list
+      for (const symbol of this.getRecurringInvestmentSymbols()) symbols.add(symbol);
+
+      const symbolsArray = Array.from(symbols).sort();
+      console.log(`📊 Portfolio symbols (held now or previously): ${symbolsArray.length}`);
+      return symbolsArray;
+    } catch (error) {
+      console.error('❌ Error reading portfolio symbols:', error.message);
+      return [];
+    }
+  }
+
+  /** Active Fundserv / DCA positions from the recurring-investments config. */
+  getRecurringInvestmentSymbols() {
+    try {
+      const configPath = path.join(__dirname, 'data', 'recurring-investments.json');
+      if (!fs.existsSync(configPath)) return [];
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      return (config.recurringInvestments || [])
+        .filter(i => i && i.symbol && i.active !== false)
+        .map(i => i.symbol.toUpperCase());
+    } catch (error) {
+      console.error('❌ Error reading recurring investments:', error.message);
+      return [];
+    }
+  }
+
   // Get all unique symbols from CSV files in uploads directory
   getAllUniqueSymbolsFromCSVFiles() {
     try {

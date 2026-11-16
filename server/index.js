@@ -28,6 +28,8 @@ const fibonacciRoutes = require('./routes/fibonacci');
 const earningsRoutes = require('./routes/earnings');
 const marketRoutes = require('./routes/market');
 const analystRoutes = require('./routes/analyst');
+const qualityRoutes = require('./routes/quality');
+const settingsRoutes = require('./routes/settings');
 const researchRoutes = require('./routes/research');
 const questradeRoutes = require('./routes/questrade');
 
@@ -36,10 +38,8 @@ const holdingsCache = require('./cache');
 const historicalDataCache = require('./historical-cache');
 const watchlistCache = require('./watchlist-cache');
 const fileTracker = require('./file-tracker');
-const historicalDataPreloader = require('./historical-data-preloader');
-const portfolioAssetDiscovery = require('./portfolio-asset-discovery');
 const portfolioValueCache = require('./portfolio-value-cache');
-const portfolioValuePreloader = require('./portfolio-value-preloader');
+const { runStartupPreload } = require('./startup-preload');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -113,6 +113,8 @@ app.use('/api/fibonacci', fibonacciRoutes);
 app.use('/api/earnings', earningsRoutes);
 app.use('/api/market', marketRoutes);
 app.use('/api/analyst', analystRoutes);
+app.use('/api/quality', qualityRoutes);
+app.use('/api/settings', settingsRoutes);
 app.use('/api/research', researchRoutes);
 app.use('/api/questrade', questradeRoutes);
 
@@ -220,9 +222,18 @@ async function initializeCache() {
           
           // Import the cache function dynamically to avoid circular dependencies
           const { cacheStockPricesFromHoldings } = require('./routes/portfolio');
-          
-          // Cache prices for the most recent portfolio's holdings
-          await cacheStockPricesFromHoldings(mostRecentPortfolio.holdings);
+
+          /*
+           * Launch may be minutes after the last fetch (the boot sync, a
+           * restart) or weeks after it, so the question is never "is the cache
+           * old" but "is it missing anything the market has since printed".
+           * cacheStockPricesFromHoldings asks that per symbol: outside the
+           * session a stock holding the last close needs nothing, and a live
+           * price (session stocks, crypto) is reused if it is under an hour old
+           * — the hourly cron tops it up from there, so refetching a
+           * 30-minute-old price at launch would buy nothing.
+           */
+          await cacheStockPricesFromHoldings(mostRecentPortfolio.holdings, { maxAgeMs: 60 * 60 * 1000 });
 
           const statsAfter = holdingsCache.getStats();
           console.log(`📊 Cache after initialization: ${statsAfter.totalEntries} entries`);
@@ -233,29 +244,8 @@ async function initializeCache() {
           const watchlistStats = watchlistCache.getStats();
           console.log(`📋 Watchlist initialized: ${watchlistStats.activeCount} active, ${watchlistStats.inactiveCount} inactive symbols`);
           
-          // Pre-populate historical cache for all portfolio assets
-          console.log('📈 Pre-populating historical cache for all portfolio assets...');
-          setTimeout(async () => {
-            try {
-              const preloadResult = await historicalDataPreloader.prePopulateHistoricalCache();
-              if (preloadResult.success) {
-                console.log(`✅ Historical cache pre-population completed: ${preloadResult.symbolsProcessed} symbols processed in ${preloadResult.duration}ms`);
-
-                // After historical cache is populated, calculate portfolio value over time
-                console.log('💰 Calculating portfolio value over time...');
-                const portfolioValueResult = await portfolioValuePreloader.prePopulatePortfolioValue();
-                if (portfolioValueResult.success) {
-                  console.log(`✅ Portfolio value cache pre-population completed in ${portfolioValueResult.duration}ms`);
-                } else {
-                  console.log(`⚠️ Portfolio value cache pre-population failed: ${portfolioValueResult.message}`);
-                }
-              } else {
-                console.log(`⚠️ Historical cache pre-population failed: ${preloadResult.message}`);
-              }
-            } catch (error) {
-              console.error('❌ Error during historical cache pre-population:', error.message);
-            }
-          }, 2000); // Start 2 seconds after server startup to avoid overwhelming startup
+          // Warm the caches in priority order — see runStartupPreload()
+          setTimeout(() => { runStartupPreload(); }, 2000);
         } else {
           console.log('⚠️ No holdings found in most recent portfolio');
         }
@@ -372,6 +362,54 @@ function isStockMarketWindowClosed(now = new Date()) {
   return day === 0 || day === 6 || hour < 8 || hour > 17;
 }
 
+/**
+ * Do any stocks still need a price, or are we already holding the close?
+ *
+ * The window check above is a blunt clock test — it still refreshes 8:00-9:30
+ * and 16:00-17:00, when no new print exists. This asks the cache instead: if
+ * every stock was fetched after the last closing bell, there is nothing to get
+ * until the next open, so the tick can skip stocks entirely.
+ *
+ * Deliberately per-symbol rather than one global timestamp: a symbol added or
+ * failed mid-session is missing its close while everything else has one, and
+ * that is exactly the case a global check would sit on until the next morning.
+ *
+ * Scoped to positions currently held, which is also what the sidebar shows.
+ * The cache additionally holds exited positions and delisted tickers that can
+ * never be fetched again — SQ, RGTI and ACCD still carry a 2020 sentinel and a
+ * null price — and counting those would leave the answer permanently "yes" and
+ * the skip permanently dead.
+ */
+function stocksNeedingPrice(now = new Date()) {
+  const { shouldRefreshPrice } = require('./utils/market-hours');
+  const stale = [];
+  if (!holdingsCache || !holdingsCache.cache) return stale;
+
+  let active = null;
+  try {
+    const watchlist = watchlistCache.getWatchlist();
+    if (watchlist?.active?.length) {
+      active = new Set(watchlist.active.map(s => String(s).toUpperCase()));
+    }
+  } catch (err) {
+    // Watchlist unavailable: fall through and check everything rather than
+    // silently skipping a refresh we cannot prove is unnecessary
+  }
+
+  const { isCanadianFundCode } = require('./services/recurring-investments');
+
+  for (const [symbol, data] of holdingsCache.cache.entries()) {
+    if (data.sector === 'Cryptocurrency') continue;
+    // Funds are held via the recurring-investments config, so they are never in
+    // the watchlist — exempt them from the active filter rather than lose them
+    const isFund = isCanadianFundCode(symbol);
+    if (!isFund && active && !active.has(String(symbol).toUpperCase())) continue;
+    const fetchedAt = data.fetchedAt || data.lastUpdated || null;
+    if (shouldRefreshPrice(fetchedAt, isFund ? 'f' : 's', now)) stale.push(symbol);
+  }
+  return stale;
+}
+
 // Automatic cache refresh function
 async function refreshCacheBackground(options = {}) {
   try {
@@ -422,8 +460,17 @@ app.listen(PORT, async () => {
   // Schedule automatic cache refresh every hour
   // Cron expression: '0 * * * *' = At minute 0 of every hour (e.g., 9:00, 10:00, 11:00)
   cron.schedule('0 * * * *', () => {
-    const skipStocks = isStockMarketWindowClosed();
-    console.log(`⏰ Hourly cache refresh triggered by scheduler${skipStocks ? ' (market closed - crypto only)' : ''}`);
+    // Two gates, cheapest first: the clock rules out the obvious dead hours,
+    // then the cache rules out the rest — after the close there is no newer
+    // print to fetch, so ticks between the bell and the next open are wasted.
+    const stale = stocksNeedingPrice();
+    const skipStocks = isStockMarketWindowClosed() || stale.length === 0;
+    const why = isStockMarketWindowClosed()
+      ? 'market closed - crypto only'
+      : stale.length === 0
+        ? 'all stocks hold the close - crypto only'
+        : `${stale.length} stock(s) need a price`;
+    console.log(`⏰ Hourly cache refresh triggered by scheduler (${why})`);
     refreshCacheBackground({ skipStocks });
   });
 

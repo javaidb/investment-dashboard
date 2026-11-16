@@ -49,6 +49,7 @@ interface WinLossStats {
   totalRealized: number;
   bestTrade: { symbol: string; profit: number } | null;
   worstTrade: { symbol: string; profit: number } | null;
+  incompleteSymbols?: string[];
 }
 
 interface SectorPerformance {
@@ -400,6 +401,12 @@ const Insights: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+
+        {winLossStats && winLossStats.incompleteSymbols && winLossStats.incompleteSymbols.length > 0 && (
+          <p style={{ fontSize: '11px', color: '#fbbf24', fontFamily: "'IBM Plex Mono',monospace", marginTop: '12px' }}>
+            ⚠ Some sells of {winLossStats.incompleteSymbols.join(', ')} have no recorded purchase (e.g. transferred-in shares) — those sells are excluded from these stats.
+          </p>
         )}
       </div>
       )}

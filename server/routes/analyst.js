@@ -1,12 +1,15 @@
 const express = require('express');
 const axios = require('axios');
 const router = express.Router();
+const { fetchQuoteSummary } = require('../utils/yahoo-finance');
+const { getUSDtoCADRate } = require('../utils/currency');
 
 const KNOWN_CRYPTOS = new Set(['BTC','ETH','ADA','SOL','DOT','LINK','UNI','MATIC','AVAX','ATOM','LTC','BCH','XRP','DOGE','SHIB','TRX','ETC','FIL','NEAR','ALGO','TRUMP']);
 
 const priceTargetCache = {};
 const insiderCache = {};
 const PT_TTL  = 24 * 60 * 60 * 1000;
+const PT_FAIL_TTL = 30 * 60 * 1000; // request failed (429/5xx/network) — retry sooner
 const INS_TTL = 60 * 60 * 1000;
 
 // Parallel-safe Finnhub fetch: just enforces a per-call timeout, no global throttle.
@@ -29,86 +32,102 @@ async function pLimit(tasks, concurrency = 5) {
   return results;
 }
 
+/**
+ * Analyst price targets — Yahoo quoteSummary `financialData`.
+ *
+ * Finnhub's /stock/price-target is a premium endpoint: on our key every call
+ * 403'd, the batch swallowed it, and every "analyst" target in the app was
+ * really the avgCost × 1.5 fallback. Yahoo is free and also covers TSX names,
+ * so symbols are passed through with their .TO/.V/.CN suffix intact (stripping
+ * it would resolve CCO to Clear Channel instead of Cameco).
+ *
+ * Targets are quoted in the listing's currency (`price.currency`), NOT
+ * `financialData.financialCurrency` — NVO reports in DKK but its ADR target is
+ * USD. Native fields keep that currency; the *CAD fields are converted with the
+ * live USD/CAD rate and are what the UI should compare against CAD prices.
+ */
+const num = v => (v && typeof v === 'object' ? v.raw : v);
+const pos = v => { const n = num(v); return typeof n === 'number' && n > 0 ? n : null; };
+
+async function fetchYahooTarget(symbol) {
+  const qs = await fetchQuoteSummary(symbol, ['financialData', 'price'], 10000);
+  const fd = qs?.financialData || {};
+  const currency = qs?.price?.currency || null;
+  const data = {
+    symbol,
+    source: 'yahoo',
+    currency,
+    targetMean:   pos(fd.targetMeanPrice),
+    targetMedian: pos(fd.targetMedianPrice),
+    targetHigh:   pos(fd.targetHighPrice),
+    targetLow:    pos(fd.targetLowPrice),
+    analystCount: pos(fd.numberOfAnalystOpinions),
+    recommendationKey: fd.recommendationKey && fd.recommendationKey !== 'none' ? fd.recommendationKey : null,
+    lastUpdated: new Date().toISOString(),
+  };
+  return data;
+}
+
+// CAD view of a target. Rate is looked up per response, not cached with the
+// target, so a day-old target still converts at today's rate.
+function withCAD(data, usdCad) {
+  const rate = data.currency === 'CAD' ? 1 : data.currency === 'USD' ? usdCad : null;
+  const cad = v => (v != null && rate != null ? v * rate : null);
+  return {
+    ...data,
+    targetMeanCAD: cad(data.targetMean),
+    targetMedianCAD: cad(data.targetMedian),
+    targetHighCAD: cad(data.targetHigh),
+    targetLowCAD: cad(data.targetLow),
+  };
+}
+
+async function getTarget(symbol) {
+  const now = Date.now();
+  const c = priceTargetCache[symbol];
+  if (c && now - c.ts < (c.failed ? PT_FAIL_TTL : PT_TTL)) return c.failed ? null : c.data;
+  try {
+    const data = await fetchYahooTarget(symbol);
+    priceTargetCache[symbol] = { data, ts: now };
+    return data;
+  } catch (err) {
+    console.warn(`⚠️ Analyst target fetch failed for ${symbol}: ${err.response?.status ?? ''} ${err.message}`);
+    priceTargetCache[symbol] = { failed: true, ts: now };
+    return null;
+  }
+}
+
 // GET /api/analyst/price-target/:symbol
 router.get('/price-target/:symbol', async (req, res) => {
-  const raw = req.params.symbol;
-  const symbol = raw.replace(/\.(TO|V|CN)$/i, '');
-
-  if (KNOWN_CRYPTOS.has(symbol.toUpperCase())) {
+  const symbol = req.params.symbol;
+  if (KNOWN_CRYPTOS.has(symbol.replace(/\.(TO|V|CN)$/i, '').toUpperCase())) {
     return res.json({ success: true, symbol, priceTarget: null, message: 'Crypto — no analyst targets' });
   }
-
-  const now = Date.now();
-  if (priceTargetCache[symbol] && now - priceTargetCache[symbol].ts < PT_TTL) {
-    return res.json({ success: true, ...priceTargetCache[symbol].data, cached: true });
-  }
-
-  const KEY = process.env.FINNHUB_API_KEY;
-  if (!KEY) return res.json({ success: false, error: 'FINNHUB_API_KEY not set' });
-
-  try {
-    const ptRes = await finnhubGet(`https://finnhub.io/api/v1/stock/price-target?symbol=${symbol}&token=${KEY}`);
-    const d = ptRes.data || {};
-    const data = {
-      symbol,
-      targetMean: d.targetMean > 0 ? d.targetMean : null,
-      targetHigh: d.targetHigh > 0 ? d.targetHigh : null,
-      targetLow: d.targetLow > 0 ? d.targetLow : null,
-      lastUpdated: d.lastUpdated || null,
-      analystCount: d.numberOfAnalysts || null,
-    };
-    priceTargetCache[symbol] = { data, ts: now };
-    res.json({ success: true, ...data });
-  } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
-  }
+  const data = await getTarget(symbol);
+  if (!data) return res.status(502).json({ success: false, error: 'target fetch failed' });
+  res.json({ success: true, ...withCAD(data, await getUSDtoCADRate()) });
 });
 
 // POST /api/analyst/price-targets/batch
-// Fetches up to 5 symbols in parallel to keep total time low.
+// Only symbols with actual coverage (a mean target) appear in `targets`;
+// `failed` lists symbols whose request errored, so the UI can tell "no
+// coverage" apart from "couldn't ask".
 router.post('/price-targets/batch', async (req, res) => {
-  const rawSymbols = (req.body?.symbols || [])
-    .filter(s => !KNOWN_CRYPTOS.has(s.replace(/\.(TO|V|CN)$/i, '').toUpperCase()));
+  const symbols = Array.from(new Set((req.body?.symbols || [])
+    .filter(s => typeof s === 'string' && !KNOWN_CRYPTOS.has(s.replace(/\.(TO|V|CN)$/i, '').toUpperCase()))));
 
-  const KEY = process.env.FINNHUB_API_KEY;
-  if (!KEY) return res.json({ success: false, error: 'FINNHUB_API_KEY not set', targets: {} });
-
-  const now = Date.now();
+  const usdCad = await getUSDtoCADRate();
   const targets = {};
+  const failed = [];
 
-  // Separate symbols into cached vs needs-fetch
-  const toFetch = [];
-  for (const raw of rawSymbols) {
-    const symbol = raw.replace(/\.(TO|V|CN)$/i, '');
-    if (priceTargetCache[symbol] && now - priceTargetCache[symbol].ts < PT_TTL) {
-      targets[raw] = priceTargetCache[symbol].data;
-    } else {
-      toFetch.push({ raw, symbol });
-    }
-  }
+  await pLimit(symbols.map(symbol => async () => {
+    const data = await getTarget(symbol);
+    if (!data) failed.push(symbol);
+    else if (data.targetMean != null) targets[symbol] = withCAD(data, usdCad);
+  }), 4);
 
-  // Fetch uncached symbols in parallel (5 at a time)
-  await pLimit(toFetch.map(({ raw, symbol }) => async () => {
-    try {
-      const ptRes = await finnhubGet(
-        `https://finnhub.io/api/v1/stock/price-target?symbol=${symbol}&token=${KEY}`
-      );
-      const d = ptRes.data || {};
-      const data = {
-        symbol,
-        targetMean: d.targetMean > 0 ? d.targetMean : null,
-        targetHigh: d.targetHigh > 0 ? d.targetHigh : null,
-        targetLow: d.targetLow > 0 ? d.targetLow : null,
-        lastUpdated: d.lastUpdated || null,
-        analystCount: d.numberOfAnalysts || null,
-      };
-      priceTargetCache[symbol] = { data, ts: now };
-      // Only include in response if there's actual coverage
-      if (data.targetMean !== null) targets[raw] = data;
-    } catch (_) { /* skip */ }
-  }), 5);
-
-  res.json({ success: true, targets });
+  if (failed.length) console.warn(`⚠️ Analyst targets: ${failed.length}/${symbols.length} failed (${failed.join(', ')})`);
+  res.json({ success: true, source: 'yahoo', usdCad, targets, failed });
 });
 
 // GET /api/analyst/insider/:symbol — 90-day insider transactions

@@ -29,6 +29,11 @@
       "react-app/jest"
     ]
   },
+  "jest": {
+    "transformIgnorePatterns": [
+      "node_modules/(?!axios)/"
+    ]
+  },
   "browserslist": {
     "production": [
       ">0.2%",
@@ -42,6 +47,7 @@
     ]
   },
   "devDependencies": {
+    "@types/jest": "^27.5.2",
     "autoprefixer": "^10.4.21",
     "postcss": "^8.4.0",
     "react-scripts": "5.0.1",

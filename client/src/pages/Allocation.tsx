@@ -4,6 +4,11 @@ import axios from 'axios';
 import { TrendingUp, Target, Calendar, AlertTriangle, Save, FolderOpen, Trash2, CheckCircle, XCircle, Clock, Activity } from 'lucide-react';
 import FrameworkAllocationView from '../components/FrameworkAllocationView';
 import PriceTargetsCard from '../components/PriceTargetsCard';
+import PositionActionBoard from '../components/PositionActionBoard';
+import { TrimIndicators } from '../utils/trimEngine';
+import AccountAllocationCards from '../components/AccountAllocationCards';
+import { loadFrameworkOverrides, resolveFramework } from '../utils/framework';
+import { ROLE_TIERS, isFrameworkExcluded } from '../data/portfolio-framework';
 
 // ── palette ────────────────────────────────────────────────────────────────
 const C = {
@@ -45,6 +50,9 @@ interface RecurringInvestment {
   name: string;
   currentValue: number;
   totalInvested: number;
+  accounts?: string[];
+  enabled?: boolean;
+  type?: string;
 }
 
 interface RebalancingStrategy {
@@ -113,6 +121,7 @@ const Allocation: React.FC = () => {
   const [symbolSubsectors, setSymbolSubsectors] = useState<Record<string, string[]>>({});
   const [symbolMomentum, setSymbolMomentum] = useState<Record<string, number>>({});
   const [symbolMomentum5, setSymbolMomentum5] = useState<Record<string, number>>({});
+  const [symbolIndicators, setSymbolIndicators] = useState<Record<string, TrimIndicators>>({});
 
   const [adjustments, setAdjustments] = useState<{ [symbol: string]: number }>({});
   const [showAdjustments, setShowAdjustments] = useState(false);
@@ -127,6 +136,7 @@ const Allocation: React.FC = () => {
   const [selectedStrategyToOverwrite, setSelectedStrategyToOverwrite] = useState<string>('');
 
   const [holdingFilter, setHoldingFilter] = useState<'active' | 'all'>('active');
+  const [pendingRecommendations, setPendingRecommendations] = useState(false);
 
   // Same key as NewsBoard — served from React Query cache when NewsBoard was visited
   const { data: watchlistData } = useQuery(
@@ -138,9 +148,33 @@ const Allocation: React.FC = () => {
     { staleTime: 5 * 60_000, cacheTime: 30 * 60_000 }
   );
 
+  // Same query key as AccountAllocationCards, so React Query serves both from
+  // one request rather than fetching the breakdown twice on this page.
+  const { data: accountBreakdown } = useQuery(
+    'allocation-account-breakdown',
+    () => axios.get('/api/portfolio/account-breakdown').then(r => r.data),
+    { staleTime: 300_000, cacheTime: 900_000, retry: 1 }
+  );
+
+  // Raw net shares per account. The framework view needs the magnitudes (to split
+  // sleeve value across accounts), not just which accounts are involved.
+  const symbolAccountShares = useMemo<Record<string, Record<string, number>>>(
+    () => accountBreakdown?.symbolShares ?? {},
+    [accountBreakdown]
+  );
+
   const [recommendations, setRecommendations] = useState<RebalancingRecommendation[]>([]);
   const [loadingRecommendations, setLoadingRecommendations] = useState(false);
   const [showRecommendations, setShowRecommendations] = useState(false);
+
+  // Kept in state rather than read per render so the simulator's band buttons
+  // follow role changes made in the framework view above it.
+  const [fwOverrides, setFwOverrides] = useState(() => loadFrameworkOverrides());
+  useEffect(() => {
+    const handler = () => setFwOverrides(loadFrameworkOverrides());
+    window.addEventListener('investment-dashboard:targets-wrote-framework', handler);
+    return () => window.removeEventListener('investment-dashboard:targets-wrote-framework', handler);
+  }, []);
 
   useEffect(() => {
     fetchData();
@@ -194,12 +228,31 @@ const Allocation: React.FC = () => {
         const data = await res.json();
         const momMap: Record<string, number> = {};
         const mom5Map: Record<string, number> = {};
+        // The same response already carries RSI, distance from the moving
+        // averages and Bollinger %B — the stretch signals the trim card needs.
+        // Only momentum was being kept; the rest was computed and thrown away.
+        const indMap: Record<string, TrimIndicators> = {};
         for (const rec of (data.recommendations || [])) {
           if (rec.indicators?.momentum20 != null) momMap[rec.symbol] = rec.indicators.momentum20;
           if (rec.indicators?.momentum5 != null) mom5Map[rec.symbol] = rec.indicators.momentum5;
+          if (rec.indicators) {
+            indMap[rec.symbol] = {
+              rsi: rec.indicators.rsi,
+              momentum5: rec.indicators.momentum5,
+              momentum20: rec.indicators.momentum20,
+              distanceFromMA20: rec.indicators.distanceFromMA20,
+              distanceFromMA50: rec.indicators.distanceFromMA50,
+              bollingerB: rec.indicators.bollingerB,
+              atrPercent: rec.indicators.atrPercent,
+              macdBullish: rec.indicators.macdBullish,
+              sellScore: rec.sellScore,
+              buyScore: rec.buyScore,
+            };
+          }
         }
         setSymbolMomentum(momMap);
         setSymbolMomentum5(mom5Map);
+        setSymbolIndicators(indMap);
       }
     } catch (e) {
       console.error('Error fetching momentum data:', e);
@@ -281,6 +334,38 @@ const Allocation: React.FC = () => {
     }
   };
 
+  /**
+   * Load trim recommendations into the simulator.
+   *
+   * Unit change, easy to miss: trims are sized in market value (sleeve weights
+   * are market value) while `adjustments` are cost basis — `currentAllocations`
+   * above is built from `p.totalCost`. Under average cost, selling a fraction
+   * of a position retires that same fraction of its cost, so the market-value
+   * ratio carries straight over.
+   */
+  const applyTrimsToSimulator = (trims: { symbol: string; trimCAD: number }[]) => {
+    setAdjustments(prev => {
+      const next = { ...prev };
+      for (const { symbol, trimCAD } of trims) {
+        const p = positions.find(x => x.symbol === symbol);
+        if (!p || p.marketValue <= 0) continue;
+        next[symbol] = p.totalCost * Math.max(0, 1 - trimCAD / p.marketValue);
+      }
+      return next;
+    });
+    setShowAdjustments(true);
+    setPendingRecommendations(true);
+  };
+
+  // Runs after the adjustments commit, so the POST sees the new amounts rather
+  // than the ones captured when the button was clicked.
+  useEffect(() => {
+    if (!pendingRecommendations) return;
+    setPendingRecommendations(false);
+    fetchRecommendations();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingRecommendations]);
+
   // ── derived ──────────────────────────────────────────────────────────────
   const allAssets = [
     ...positions.filter(p => p.shares > 0).map(p => ({
@@ -345,6 +430,40 @@ const Allocation: React.FC = () => {
       : []),
   ];
 
+  // ── scale a position to a band edge ──────────────────────────────────────
+  /**
+   * Cost basis needed for a position to land at `targetPct` of the sleeve.
+   *
+   * The sleeve is not a fixed denominator — resizing this position also resizes
+   * the sleeve — so solving `M / (S_others + M) = t` for the target market value
+   * gives `M = t·S_others / (1 − t)`. Naively taking `t × currentSleeve`
+   * undershoots on every increase and overshoots on every decrease.
+   *
+   * Cost is then derived from market value at the position's existing
+   * cost/value ratio, which is exactly how frameworkPositions scales the other
+   * direction, so the round trip is consistent.
+   */
+  const costForPct = (symbol: string, targetPct: number): number | null => {
+    const t = targetPct / 100;
+    if (!(t > 0) || t >= 1) return null;
+
+    const sOthers = frameworkPositions
+      .filter(x =>
+        x.symbol !== symbol &&
+        x.type !== 'c' &&
+        !isFrameworkExcluded(x.symbol, x.type) &&
+        (x.shares ?? 0) > 0.001 &&
+        x.marketValue > 0 &&
+        !resolveFramework(x.symbol, fwOverrides)?.excludeFromSleeve)
+      .reduce((s, x) => s + x.marketValue, 0);
+
+    const targetMV = (t * sOthers) / (1 - t);
+    const p = positions.find(x => x.symbol === symbol);
+    // Not held (or no basis to scale from): the simulator treats cost 1:1 with value.
+    if (!p || !(p.marketValue > 0) || !(p.totalCost > 0)) return targetMV;
+    return targetMV * (p.totalCost / p.marketValue);
+  };
+
   // ── btn styles ───────────────────────────────────────────────────────────
   const btnPrimary = (color = C.blue) => ({
     background: color, color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px',
@@ -385,6 +504,15 @@ const Allocation: React.FC = () => {
         {/* ── Price Targets & Upside ── */}
         <PriceTargetsCard />
 
+        {/* ── Position actions: trim / add tiles, with the selected one charted ── */}
+        {positions.length > 0 && (
+          <PositionActionBoard
+            positions={positions}
+            indicators={symbolIndicators}
+            onApplyToSimulator={applyTrimsToSimulator}
+          />
+        )}
+
         {/* ── Framework Allocation View ── */}
         {(positions.length > 0 || recurringInvestments.length > 0) && (
           <Card>
@@ -392,7 +520,7 @@ const Allocation: React.FC = () => {
               <div>
                 <SectionLabel>Portfolio Framework Allocation</SectionLabel>
                 <div style={{ fontFamily: C.mono, fontSize: 11, color: C.dim, marginTop: 4 }}>
-                  Anchor · Supporting · Speculative — with sector targets and sizing compliance
+                  Anchor · Speculative · Review queue — sector caps and sizing compliance
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -424,6 +552,7 @@ const Allocation: React.FC = () => {
                 symbolSubsectors={symbolSubsectors}
                 symbolMomentum5={symbolMomentum5}
                 symbolMomentum20={symbolMomentum}
+                symbolAccountShares={symbolAccountShares}
                 showAll={holdingFilter === 'all'}
               />
             </div>
@@ -435,8 +564,20 @@ const Allocation: React.FC = () => {
           <Card>
             <div style={{ padding: '14px 16px', borderBottom: `1px solid ${C.border}`, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <div>
-                <SectionLabel>Portfolio Rebalancing Simulator</SectionLabel>
-                <div style={{ fontFamily: C.mono, fontSize: 11, color: C.dim, marginTop: 4 }}>Adjust asset investments to see how framework targets change</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <SectionLabel>Portfolio Rebalancing Simulator</SectionLabel>
+                  <span style={{
+                    fontFamily: C.mono, fontSize: 10, fontWeight: 700, letterSpacing: '0.1em',
+                    color: '#fbbf24', background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.4)',
+                    borderRadius: 3, padding: '2px 7px', textTransform: 'uppercase',
+                  }}>
+                    Cost basis
+                  </span>
+                </div>
+                <div style={{ fontFamily: C.mono, fontSize: 11, color: C.dim, marginTop: 4 }}>
+                  Every figure below is <span style={{ color: '#fbbf24' }}>invested cost</span>, not market value.
+                  Market value is scaled by the same ratio to project framework weights.
+                </div>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button style={btnPrimary('#7c3aed')} onClick={() => setShowLoadModal(true)}>
@@ -457,11 +598,11 @@ const Allocation: React.FC = () => {
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16, padding: '10px 14px', background: C.inner, borderRadius: 6, border: `1px solid ${C.border}` }}>
                   <div style={{ display: 'flex', gap: 24 }}>
                     <div>
-                      <div style={{ fontFamily: C.mono, fontSize: 10, color: C.dim, letterSpacing: '0.1em', textTransform: 'uppercase', marginBottom: 2 }}>Original</div>
+                      <div style={{ fontFamily: C.mono, fontSize: 10, color: C.dim, letterSpacing: '0.1em', textTransform: 'uppercase', marginBottom: 2 }}>Original cost basis</div>
                       <div style={{ fontFamily: C.mono, fontSize: 14, fontWeight: 600, color: C.text }}>${originalTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                     </div>
                     <div>
-                      <div style={{ fontFamily: C.mono, fontSize: 10, color: C.dim, letterSpacing: '0.1em', textTransform: 'uppercase', marginBottom: 2 }}>Adjusted</div>
+                      <div style={{ fontFamily: C.mono, fontSize: 10, color: C.dim, letterSpacing: '0.1em', textTransform: 'uppercase', marginBottom: 2 }}>Adjusted cost basis</div>
                       <div style={{ fontFamily: C.mono, fontSize: 14, fontWeight: 600, color: grandTotalInvested > originalTotal ? C.green : grandTotalInvested < originalTotal ? C.red : C.text }}>
                         ${grandTotalInvested.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </div>
@@ -570,7 +711,9 @@ const Allocation: React.FC = () => {
                                 )}
                               </div>
                               <div style={{ marginBottom: 8 }}>
-                                <div style={{ fontFamily: C.mono, fontSize: 10, color: C.dim, marginBottom: 4 }}>Invested Amount</div>
+                                <div style={{ fontFamily: C.mono, fontSize: 10, color: C.dim, marginBottom: 4 }}>
+                                  Invested <span style={{ color: '#fbbf24' }}>(cost basis)</span>
+                                </div>
                                 <input
                                   type="number"
                                   value={currentVal.toFixed(2)}
@@ -579,8 +722,56 @@ const Allocation: React.FC = () => {
                                   style={{ width: '100%', padding: '6px 10px', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 4, color: C.text, fontFamily: C.mono, fontSize: 12, outline: 'none', boxSizing: 'border-box' }}
                                 />
                               </div>
+
+                              {/* Scale to a band edge. Solves for the cost that lands the
+                                  position at its tier's floor or cap once the sleeve has
+                                  been resized by the change itself. */}
+                              {(() => {
+                                const fw = resolveFramework(asset.symbol, fwOverrides);
+                                if (!fw || !fw.role || fw.verdict === 'sell') return null;
+                                const tier = ROLE_TIERS[fw.role];
+                                const edges = [
+                                  fw.floorPct != null ? { key: 'min', label: 'Min', pct: fw.floorPct } : null,
+                                  fw.capPct != null ? { key: 'max', label: 'Max', pct: fw.capPct } : null,
+                                ].filter(Boolean) as { key: string; label: string; pct: number }[];
+                                if (edges.length === 0) return null;
+                                return (
+                                  <div style={{ marginBottom: 8 }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 4 }}>
+                                      <span style={{ fontSize: 10, color: tier.color }}>{tier.icon}</span>
+                                      <span style={{ fontFamily: C.mono, fontSize: 9, color: C.dim, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+                                        Scale to {fw.role} band
+                                      </span>
+                                    </div>
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                      {edges.map(e => {
+                                        const cost = costForPct(asset.symbol, e.pct);
+                                        return (
+                                          <button
+                                            key={e.key}
+                                            title={cost == null ? 'Cannot scale' : `Set cost basis to $${Math.round(cost).toLocaleString()} so this lands at ${e.pct}% of the sleeve`}
+                                            disabled={cost == null}
+                                            onClick={() => cost != null && setAdjustments({ ...adjustments, [asset.symbol]: Math.round(cost) })}
+                                            style={{
+                                              flex: 1, padding: '5px 6px', borderRadius: 4, cursor: cost == null ? 'not-allowed' : 'pointer',
+                                              border: `1px solid ${tier.color}44`, background: `${tier.color}14`, color: tier.color,
+                                              fontFamily: C.mono, fontSize: 10, fontWeight: 600, lineHeight: 1.3,
+                                            }}
+                                          >
+                                            <div>{e.label} {e.pct}%</div>
+                                            <div style={{ opacity: 0.75, fontWeight: 400 }}>
+                                              {cost == null ? '—' : `$${Math.round(cost).toLocaleString()}`}
+                                            </div>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                );
+                              })()}
+
                               <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: C.mono, fontSize: 10 }}>
-                                <span style={{ color: C.dim }}>Original: ${asset.totalCost.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+                                <span style={{ color: C.dim }}>Original cost: ${asset.totalCost.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
                                 {diff !== 0 && (
                                   <span style={{ color: diff > 0 ? C.green : C.red, fontWeight: 600 }}>
                                     {diff > 0 ? '+' : ''}${diff.toLocaleString(undefined, { maximumFractionDigits: 0 })}
@@ -678,6 +869,11 @@ const Allocation: React.FC = () => {
               })}
             </div>
           </Card>
+        )}
+
+        {/* ── Per-Account Allocation ── */}
+        {(positions.length > 0 || recurringInvestments.length > 0) && (
+          <AccountAllocationCards positions={positions} recurringInvestments={recurringInvestments} />
         )}
 
         {/* ── Holding Period Breakdown ── */}

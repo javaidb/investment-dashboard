@@ -119,10 +119,24 @@ export const CacheProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     loadCacheData();
   }, []);
 
-  // Background refresh every 60s — same cadence as the price cache freshness buttons in the sidebar
+  // Server prices only move on the hourly refresh (or a manual sync), so poll
+  // every 10 min and catch up when the tab comes back into view — same cadence
+  // as the price cache freshness indicator in the sidebar
   useEffect(() => {
-    const id = setInterval(() => loadCacheData(false, true), 60_000);
-    return () => clearInterval(id);
+    let lastLoad = Date.now();
+    const refresh = () => {
+      lastLoad = Date.now();
+      loadCacheData(false, true);
+    };
+    const id = setInterval(refresh, 600_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastLoad > 60_000) refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
 
   useEffect(() => {

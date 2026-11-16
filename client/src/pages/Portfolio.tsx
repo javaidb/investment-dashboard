@@ -73,6 +73,8 @@ interface QuestradeSyncResult {
   success: boolean;
   sync: {
     tradeRowsStored: number;
+    newTrades: number;
+    removedTrades: number;
     activitiesFetched: number;
     totalRowsInStore: number;
     lastSyncedAt: string;
@@ -314,8 +316,10 @@ const Portfolio: React.FC = () => {
         )}
         {qtSyncMutation.isSuccess && qtSyncMutation.data && (
           <div style={{ fontFamily: mono, fontSize: '11px', color: '#4ade80', marginTop: '10px' }}>
-            Synced {qtSyncMutation.data.sync.tradeRowsStored} trade{qtSyncMutation.data.sync.tradeRowsStored === 1 ? '' : 's'}
-            {qtSyncMutation.data.reprocess.triggered ? ' — portfolio reprocessed' : ' — no new trades, portfolio unchanged'}
+            {qtSyncMutation.data.sync.newTrades + qtSyncMutation.data.sync.removedTrades > 0
+              ? `${qtSyncMutation.data.sync.newTrades} new trade${qtSyncMutation.data.sync.newTrades === 1 ? '' : 's'}${qtSyncMutation.data.sync.removedTrades > 0 ? `, ${qtSyncMutation.data.sync.removedTrades} removed` : ''}`
+              : 'No new trades'}
+            {qtSyncMutation.data.reprocess.triggered ? ' — portfolio reprocessed' : ' — portfolio unchanged'}
           </div>
         )}
         {!qtStatus?.configured && (
@@ -501,13 +505,13 @@ const Portfolio: React.FC = () => {
                                   {holding.currentValue ? fmtCAD(holding.currentValue) : <span style={{ color: '#2a3445', fontStyle: 'italic' }}>N/A</span>}
                                 </td>
                                 <td style={{ padding: '10px 14px' }}>
-                                  {holding.totalPnL !== undefined ? (
+                                  {holding.totalPnL != null ? (
                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                       <span style={{ fontFamily: mono, fontSize: '11px', fontWeight: 600, padding: '3px 9px', borderRadius: '4px', display: 'inline-flex', alignItems: 'center', gap: '4px', background: holding.totalPnL >= 0 ? 'rgba(34,197,94,0.1)' : 'rgba(239,68,68,0.1)', color: holding.totalPnL >= 0 ? '#4ade80' : '#f87171', border: `1px solid ${holding.totalPnL >= 0 ? 'rgba(34,197,94,0.25)' : 'rgba(239,68,68,0.25)'}` }}>
                                         {holding.totalPnL >= 0 ? <TrendingUp style={{ width: '10px', height: '10px' }} /> : <TrendingDown style={{ width: '10px', height: '10px' }} />}
                                         {fmtCAD(holding.totalPnL)}
                                       </span>
-                                      {holding.totalPnLPercent !== undefined && (
+                                      {holding.totalPnLPercent != null && (
                                         <span style={{ fontFamily: mono, fontSize: '11px', fontWeight: 600, color: holding.totalPnLPercent >= 0 ? '#4ade80' : '#f87171' }}>
                                           {fmtPct(holding.totalPnLPercent)}
                                         </span>

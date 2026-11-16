@@ -85,7 +85,8 @@ router.get('/questrade-deposits', async (req, res) => {
                   const activityType = (row['activity_type'] || '').trim();
                   if (activityType !== 'MoneyMovement') continue;
 
-                  dateStr = (row['transaction_date'] || '').trim();
+                  // Newer exports renamed transaction_date to effective_at
+                  dateStr = (row['transaction_date'] || row['effective_at'] || '').trim();
                   amount = parseFloat(row['net_cash_amount'] || '0');
                 } else {
                   // Old monthly-statement format — check filename for TFSA
@@ -210,7 +211,8 @@ router.get('/rrsp-contributions', async (req, res) => {
                   const activityType = (row['activity_type'] || '').trim();
                   if (activityType !== 'MoneyMovement') continue;
 
-                  dateStr = (row['transaction_date'] || '').trim();
+                  // Newer exports renamed transaction_date to effective_at
+                  dateStr = (row['transaction_date'] || row['effective_at'] || '').trim();
                   amount = parseFloat(row['net_cash_amount'] || '0');
                 } else {
                   if (!file.toUpperCase().includes('RRSP')) continue;

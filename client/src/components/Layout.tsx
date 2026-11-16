@@ -1,17 +1,22 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { useQuery } from 'react-query';
+import { useQuery, useQueryClient } from 'react-query';
 import axios from 'axios';
+import MarketStateGauge from './MarketStateGauge';
 import { useCache } from '../contexts/CacheContext';
-import { POSITION_ROLES, SIZING_RULES } from '../data/portfolio-framework';
-import type { PositionFramework, PositionRole } from '../data/portfolio-framework';
+import { loadFrameworkOverrides, resolveFramework, weightBand, isPastReview } from '../utils/framework';
+import {
+  ROLE_TIERS, QUEUE_POLICY, TOTAL_POSITION_CAP, minAnchorsNeeded,
+} from '../data/portfolio-framework';
+import type { PositionRole } from '../data/portfolio-framework';
+import { dipHistoryVerdict, loadTrimPolicy } from '../utils/trimEngine';
+import type { DipHistory, TrimIndicators } from '../utils/trimEngine';
 import {
   Upload,
   Database,
   Image,
   PieChart,
   Activity,
-  Calculator,
   Eye,
   LineChart,
   Newspaper,
@@ -21,6 +26,10 @@ import {
   Settings,
   Search,
   BarChart2,
+  ShieldCheck,
+  Layers,
+  ToggleLeft,
+  ToggleRight,
 } from 'lucide-react';
 
 interface LayoutProps {
@@ -41,7 +50,89 @@ type NavigationSeparator = {
 
 type NavigationElement = NavigationItem | NavigationSeparator;
 
+// Per-account P&L inputs: market value and cost of open positions, plus realized
+// figures from sales. Subsets (funds / crypto / per-broker) use the same shape so
+// one routine computes P&L for a whole account or any slice of it.
+type Bucket = { value: number; cost: number; realized: number; gross: number; sold: number };
+
 const mono = "'IBM Plex Mono', 'Courier New', monospace";
+
+// Alert groups that read bullish vs bearish. Module-scope so the confluence
+// chip scoring can live in a useMemo rather than re-running every render.
+const BUY_IDS  = new Set(['alloc-uw', 'ma-below200', 'ma-below50', 'rsi-os', 'fib-golden', 'fib-support', 'sig-dip', 'sig-recovery', 'sig-prime', 'sig-value', 'sig-trend', 'sig-reversal']);
+const SELL_IDS = new Set(['alloc-ow', 'alloc-exit', 'alloc-trim', 'rsi-ob', 'near-target']);
+const SCENARIO_IDS = new Set(['sig-dip', 'sig-recovery', 'sig-prime', 'sig-value', 'sig-trend', 'sig-reversal']);
+
+// ── Evidence families ────────────────────────────────────────────────────────
+// Cards that read the SAME underlying fact belong to one family and vote once.
+// Previously an oversold name fired rsi-os + sig-reversal + sig-dip and scored
+// as three independent confirmations, when it was one fact (RSI/Bollinger
+// stretch) measured three ways — which systematically floated whatever was most
+// oversold to the top, the population with the worst false-positive rate.
+// `sizing` and `exit` are both your own decisions but mean different things:
+// sizing is a risk/concentration call and is independent of P&L, while exit is
+// price- or verdict-driven. Collapsing them made "SELL" appear on positions
+// held at a loss with no explanation.
+type EvidenceFamily = 'sizing' | 'exit' | 'trend' | 'drawdown' | 'meanReversion' | 'valuation';
+
+const FAMILY_OF: Record<string, { family: EvidenceFamily; dir: 'buy' | 'sell' }> = {
+  // Position weight vs your framework target — risk, not price
+  'alloc-uw':     { family: 'sizing',        dir: 'buy'  },
+  'alloc-ow':     { family: 'sizing',        dir: 'sell' },
+  'alloc-trim':   { family: 'sizing',        dir: 'sell' },
+  // Price target reached or an explicit sell verdict
+  'alloc-exit':   { family: 'exit',          dir: 'sell' },
+  'near-target':  { family: 'exit',          dir: 'sell' },
+  // Where price sits relative to its moving averages
+  'ma-below200':  { family: 'trend',         dir: 'buy'  },
+  'ma-below50':   { family: 'trend',         dir: 'buy'  },
+  'sig-recovery': { family: 'trend',         dir: 'buy'  },
+  'sig-trend':    { family: 'trend',         dir: 'buy'  },
+  // Depth of drawdown / retracement level
+  'sig-prime':    { family: 'drawdown',      dir: 'buy'  },
+  'fib-golden':   { family: 'drawdown',      dir: 'buy'  },
+  'fib-support':  { family: 'drawdown',      dir: 'buy'  },
+  // Oscillator stretch (RSI / Bollinger)
+  'rsi-os':       { family: 'meanReversion', dir: 'buy'  },
+  'rsi-ob':       { family: 'meanReversion', dir: 'sell' },
+  'sig-reversal': { family: 'meanReversion', dir: 'buy'  },
+  'sig-dip':      { family: 'meanReversion', dir: 'buy'  },
+  // Valuation
+  'sig-value':    { family: 'valuation',     dir: 'buy'  },
+};
+// Deliberately unmapped — context, not a directional thesis: movers-up/dn (a 3%
+// day), earn-* (an event), alloc-dec (a prompt to decide), all fund-* (slow
+// structural facts that inform the read but shouldn't rank it).
+
+// Buy cards whose thesis is "it fell, so it will come back". Their votes are
+// scaled by the symbol's own record after past dips under the 200 EMA (see
+// `dipHistoryVerdict`) — a name that historically kept falling gets them
+// vetoed. sig-trend is the exception in the trend family: it fires above the
+// 200 on an uptrend, so a family carried by it is not a dip vote.
+const DIP_CARD_IDS = new Set([
+  'ma-below200', 'ma-below50', 'sig-recovery',
+  'sig-prime', 'fib-golden', 'fib-support',
+  'rsi-os', 'sig-reversal', 'sig-dip',
+]);
+
+const DIP_VERDICT_LABEL: Record<DipHistory['verdict'], string> = {
+  proven: 'dips have come back', mixed: 'dip record is mixed',
+  failed: 'dips have not come back', unproven: 'dip record too thin',
+};
+
+const FAMILY_WEIGHT: Record<EvidenceFamily, number> = {
+  exit:          3,    // your explicit decisions outrank any indicator
+  sizing:        2.5,
+  trend:         2,
+  drawdown:      1.5,
+  meanReversion: 1.5,
+  valuation:     1,
+};
+
+const FAMILY_LABEL: Record<EvidenceFamily, string> = {
+  sizing: 'position size', exit: 'exit target', trend: 'trend',
+  drawdown: 'drawdown', meanReversion: 'RSI/BB', valuation: 'valuation',
+};
 
 const Layout: React.FC<LayoutProps> = ({ children }) => {
   const location = useLocation();
@@ -55,8 +146,28 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
   const [alertsKey, setAlertsKey] = useState(0);
   const [clock, setClock] = useState('');
   const [nowMs, setNowMs] = useState(Date.now());
+  // Account-card P&L: whether the BNS index funds / crypto count toward the figure
+  const [pnlInclFunds, setPnlInclFunds] = useState(
+    () => localStorage.getItem('sidebar-pnl-incl-funds') !== 'false'
+  );
+  const [pnlInclCrypto, setPnlInclCrypto] = useState(
+    () => localStorage.getItem('sidebar-pnl-incl-crypto') !== 'false'
+  );
   const adminRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const queryClient = useQueryClient();
+
+  // Every query the Action Alerts memo reads. Bumping alertsKey alone only
+  // recomputes over the same caches — the ↻ button must invalidate these too.
+  const ALERT_QUERY_KEYS = [
+    'sidebar-daily-changes', 'sidebar-rsi', 'sidebar-earnings-events',
+    'sidebar-analyst-targets', 'sidebar-quality-scores', 'fibonacci-batch', 'timing-recs',
+    'sidebar-dip-history',
+  ];
+  const refreshAlerts = () => {
+    ALERT_QUERY_KEYS.forEach(k => queryClient.invalidateQueries(k));
+    setAlertsKey(k => k + 1); // re-reads the localStorage target/framework overrides
+  };
 
   const navigation: NavigationElement[] = [
     { name: 'Overview', href: '/breakdown', icon: PieChart, desc: 'Portfolio summary and holdings' },
@@ -66,12 +177,12 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     { name: 'Watchlist', href: '/watchlist', icon: Eye, desc: 'Monitor holdings and watchlist' },
     { name: 'P&L Tracker', href: '/pnl', icon: LineChart, desc: 'Daily P&L history and benchmark' },
     { name: 'Insights', href: '/insights', icon: Lightbulb, desc: 'Timing, market, diversification, account' },
-    { name: 'NewsBoard', href: '/newsboard', icon: Newspaper, desc: 'Signals, earnings, market conditions' },
+    { name: 'Market', href: '/market', icon: Layers, desc: 'Sector & subsector performance across time periods' },
+    { name: 'Fundamentals', href: '/fundamentals', icon: ShieldCheck, desc: '12-point business checklist scorecard' },
     { name: 'Tax', href: '/tax', icon: Receipt, desc: 'TFSA room and account planning' },
     { name: 'Research', href: '/research', icon: BarChart2, desc: 'Signal validation & pattern discovery engine' },
     { type: 'separator', label: 'Other' },
-    { name: 'Risk', href: '/ratios', icon: Calculator, desc: 'Sharpe, beta, drawdown, risk metrics' },
-    { name: 'Analysis', href: '/analysis', icon: Activity, desc: 'Technical analysis' },
+    { name: 'NewsBoard', href: '/newsboard', icon: Newspaper, desc: 'Signals, earnings, market conditions' },
     { name: 'FIB', href: '/fib', icon: Waves, desc: 'Fibonacci retracement analysis' },
     { type: 'separator', label: 'Data' },
     { name: 'Upload', href: '/portfolio', icon: Upload, desc: 'Upload CSV portfolio files' },
@@ -94,6 +205,14 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
+  }, []);
+
+  // The alerts memo reads the framework overrides from localStorage, so it has
+  // to recompute when the server sync (or the Targets page) rewrites them.
+  useEffect(() => {
+    const handler = () => setAlertsKey(k => k + 1);
+    window.addEventListener('investment-dashboard:targets-wrote-framework', handler);
+    return () => window.removeEventListener('investment-dashboard:targets-wrote-framework', handler);
   }, []);
 
   // Close admin dropdown when clicking outside
@@ -211,7 +330,8 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
   const { data: cacheFreshnessData } = useQuery(
     'sidebar-cache-freshness',
     () => axios.get('/api/portfolio/cache/freshness').then(r => r.data),
-    { staleTime: 0, cacheTime: 120_000, refetchInterval: 60_000, retry: 1 }
+    // Server prices only move on the hourly refresh, so poll lazily and catch up on tab focus
+    { staleTime: 60_000, cacheTime: 900_000, refetchInterval: 600_000, refetchOnWindowFocus: true, retry: 1 }
   );
 
   const { data: earningsEventsData } = useQuery(
@@ -226,15 +346,26 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     { staleTime: 60 * 60 * 1000, cacheTime: 12 * 60 * 60 * 1000, retry: 1 }
   );
 
-  const finnhubActiveSymbols = useMemo(
-    () => activeSymbols.filter(s => !s.match(/\.(TO|V|CN)$/i)).slice(0, 15),
-    [activeSymbols]
-  );
+  // Yahoo covers TSX listings too, so no US-only filter or count cap
+  const analystActiveSymbols = useMemo(() => {
+    const crypto = new Set(
+      (latestPortfolio?.holdings as any[] ?? []).filter((h: any) => h.type === 'c').map((h: any) => h.symbol)
+    );
+    return activeSymbols.filter(s => !crypto.has(s));
+  }, [activeSymbols, latestPortfolio]);
 
   const { data: analystTargetsData } = useQuery(
-    ['sidebar-analyst-targets', finnhubActiveSymbols.join(',')],
-    () => axios.post('/api/analyst/price-targets/batch', { symbols: finnhubActiveSymbols }).then(r => r.data),
-    { enabled: finnhubActiveSymbols.length > 0, staleTime: 60 * 60_000, cacheTime: 24 * 60 * 60_000, retry: 1 }
+    ['sidebar-analyst-targets', analystActiveSymbols.join(',')],
+    () => axios.post('/api/analyst/price-targets/batch', { symbols: analystActiveSymbols }).then(r => r.data),
+    { enabled: analystActiveSymbols.length > 0, staleTime: 60 * 60_000, cacheTime: 24 * 60 * 60_000, retry: 1 }
+  );
+
+  // Fundamentals checklist scores — server caches statements for 7 days, so
+  // this is a cache hit after the Fundamentals page has been visited once
+  const { data: qualityScoresData } = useQuery(
+    ['sidebar-quality-scores', activeSymbols.join(',')],
+    () => axios.post('/api/quality/batch', { symbols: activeSymbols }).then(r => r.data),
+    { enabled: activeSymbols.length > 0, staleTime: 60 * 60_000, cacheTime: 24 * 60 * 60_000, retry: 1 }
   );
 
   const { data: fibBatchData } = useQuery(
@@ -243,20 +374,39 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     { enabled: activeSymbols.length > 0, staleTime: 30 * 60_000, cacheTime: 60 * 60_000, retry: 1 }
   );
 
+  // Each holding's EMA-200 position and its measured record after past dips
+  // under it — the same endpoint and stats the Action Board's ADD triggers use,
+  // so Confluence's dip votes are judged by the same evidence
+  const { data: dipHistoryData } = useQuery(
+    ['sidebar-dip-history', analystActiveSymbols.join(',')],
+    () => axios.post('/api/pnl/ema-batch', { symbols: analystActiveSymbols, types: {} }).then(r => r.data),
+    { enabled: analystActiveSymbols.length > 0, staleTime: 30 * 60_000, cacheTime: 60 * 60_000, retry: 1 }
+  );
+
   const { data: confluenceSparkData } = useQuery(
     ['confluence-spark', confluenceSel],
     async () => {
-      const res = await axios.get(`/api/portfolio/cache/historical/${confluenceSel}?period=1y`);
-      const raw: { date: string; close: number }[] = res.data?.data ?? [];
-      if (!raw.length) return null;
-      const sorted = raw.sort((a, b) => a.date.localeCompare(b.date));
-      const all = sorted.map(d => d.close);
-      const ma = (arr: number[], n: number): (number | null)[] =>
-        arr.map((_, i) => i < n - 1 ? null : arr.slice(i - n + 1, i + 1).reduce((s, v) => s + v, 0) / n);
-      const ma200 = ma(all, 200);
-      const ma50  = ma(all, 50);
-      const start = Math.max(0, all.length - 63); // last ~3 months
-      return { prices: all.slice(start), ma200: ma200.slice(start), ma50: ma50.slice(start) };
+      /**
+       * The same series the position chart draws: CAD-converted per date and
+       * with the EMAs seeded off full price history.
+       *
+       * This used to read raw cache closes and average them here, which was
+       * wrong three ways — the closes were in the listing currency while the
+       * rest of the dashboard is CAD, a 200-period mean over a one-year fetch
+       * had no value for the first two-thirds of it, and the cache's duplicate
+       * trading days made the window shorter than it looked. Two different 200
+       * lines for one asset was the visible symptom.
+       */
+      const res = await axios.get(`/api/pnl/price-series/${encodeURIComponent(confluenceSel!)}`);
+      const series: { close: number; ema50: number | null; ema200: number | null }[] =
+        res.data?.series ?? [];
+      if (!series.length) return null;
+      const win = series.slice(-63); // last ~3 months
+      return {
+        prices: win.map(p => p.close),
+        ma200: win.map(p => p.ema200),
+        ma50: win.map(p => p.ema50),
+      };
     },
     { enabled: !!confluenceSel, staleTime: 30 * 60_000, cacheTime: 60 * 60_000, retry: 1 }
   );
@@ -295,34 +445,88 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
   const accountValues = useMemo(() => {
     if (!latestPortfolio?.holdings || !accountBreakdownData?.symbolShares) return null;
     const symbolShares = accountBreakdownData.symbolShares as Record<string, Record<string, number>>;
-    const totals: Record<string, number> = { TFSA: 0, RRSP: 0, FHSA: 0, 'Non-Reg': 0 };
+    const ACCTS = ['TFSA', 'RRSP', 'FHSA', 'Non-Reg'];
+
+    // Per account: the full picture, plus the same five figures isolated for each group the
+    // P&L toggles can net out. `value` always stays whole — only the P&L figure subtracts.
+    const bucket = (): Bucket => ({ value: 0, cost: 0, realized: 0, gross: 0, sold: 0 });
+    const acc: Record<string, Bucket & { funds: Bucket; crypto: Bucket; Q: Bucket; W: Bucket }> = {};
+    for (const a of ACCTS) acc[a] = { ...bucket(), funds: bucket(), crypto: bucket(), Q: bucket(), W: bucket() };
+
+    const brokerShares = (accountBreakdownData as any).brokerShares as
+      Record<string, Record<string, { Q: number; W: number }>> | undefined;
 
     // Trade-based holdings distributed by share fraction per account
     for (const h of latestPortfolio.holdings as any[]) {
       const cv = h.currentValue || 0;
       if (cv <= 0) continue;
+      // Same CAD cost-basis derivation used elsewhere in this file
+      const cost = cv - (h.unrealizedPnL ?? 0);
+      const isCrypto = h.type === 'c';
+      const add = (a: string, frac: number) => {
+        acc[a].value += cv * frac;
+        acc[a].cost  += cost * frac;
+        if (isCrypto) { acc[a].crypto.value += cv * frac; acc[a].crypto.cost += cost * frac; }
+        // Sub-split this account's slice across the brokers holding it
+        const bs = brokerShares?.[h.symbol]?.[a];
+        const bTotal = bs ? Math.max(0, bs.Q) + Math.max(0, bs.W) : 0;
+        if (!bs || bTotal <= 0) return;
+        for (const b of ['Q', 'W'] as const) {
+          const bFrac = frac * (Math.max(0, bs[b]) / bTotal);
+          acc[a][b].value += cv * bFrac;
+          acc[a][b].cost  += cost * bFrac;
+        }
+      };
+
       const dist = symbolShares[h.symbol];
-      if (!dist) { totals['Non-Reg'] += cv; continue; }
-      const totalShares = Object.values(dist).reduce((s: number, v: any) => s + Math.max(0, v as number), 0);
-      if (totalShares <= 0) { totals['Non-Reg'] += cv; continue; }
-      for (const acct of ['TFSA', 'RRSP', 'FHSA', 'Non-Reg']) {
-        totals[acct] += cv * (Math.max(0, dist[acct] || 0) / totalShares);
-      }
+      const totalShares = dist
+        ? Object.values(dist).reduce((s: number, v: any) => s + Math.max(0, v as number), 0)
+        : 0;
+      if (!dist || totalShares <= 0) { add('Non-Reg', 1); continue; }
+      for (const a of ACCTS) add(a, Math.max(0, dist[a] || 0) / totalShares);
     }
 
     // Recurring investments: split each investment's current value equally across its accounts.
-    // These are registered-account mutual funds (e.g. Scotia Bank) that have no individual trades.
+    // These are registered-account mutual funds (e.g. Scotia Bank) that have no individual trades,
+    // so they contribute cost but never sell — gross equals cost and realized/sold stay zero.
     for (const inv of (recurringInvestments as any)?.investments ?? []) {
       const cv = inv.currentValue || 0;
       const accounts: string[] = inv.accounts || [];
       if (!inv.enabled || cv <= 0 || accounts.length === 0) continue;
       const share = cv / accounts.length;
-      for (const acct of accounts) {
-        if (acct in totals) totals[acct] += share;
+      const costShare = (inv.totalInvested ?? (cv - (inv.profitLoss || 0))) / accounts.length;
+      const isFund = String(inv.symbol || '').toUpperCase().startsWith('BNS');
+      for (const a of accounts) {
+        if (!acc[a]) continue;
+        acc[a].value += share;
+        acc[a].cost  += costShare;
+        acc[a].gross += costShare;
+        if (isFund) {
+          acc[a].funds.value += share;
+          acc[a].funds.cost  += costShare;
+          acc[a].funds.gross += costShare;
+        }
       }
     }
 
-    return totals;
+    // Realized P&L from closed/trimmed positions, attributed per account by the server.
+    // grossInvested/amountSold feed the same percentage denominator the server uses per holding.
+    const bd = accountBreakdownData as any;
+    for (const a of ACCTS) {
+      acc[a].realized += bd.realizedPnL?.[a]   || 0;
+      acc[a].gross    += bd.grossInvested?.[a] || 0;
+      acc[a].sold     += bd.amountSold?.[a]    || 0;
+      acc[a].crypto.realized += bd.crypto?.realizedPnL?.[a]   || 0;
+      acc[a].crypto.gross    += bd.crypto?.grossInvested?.[a] || 0;
+      acc[a].crypto.sold     += bd.crypto?.amountSold?.[a]    || 0;
+      for (const b of ['Q', 'W'] as const) {
+        acc[a][b].realized += bd.brokers?.[a]?.[b]?.realizedPnL   || 0;
+        acc[a][b].gross    += bd.brokers?.[a]?.[b]?.grossInvested || 0;
+        acc[a][b].sold     += bd.brokers?.[a]?.[b]?.amountSold    || 0;
+      }
+    }
+
+    return acc;
   }, [latestPortfolio, accountBreakdownData, recurringInvestments]);
 
   const todayStats = useMemo(() => {
@@ -450,7 +654,9 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
 
   const actionAlerts = useMemo(() => {
     type AlertItem = { symbol: string; detail: string; active: boolean };
-    type AlertGroup = { id: string; level: 'urgent' | 'warn' | 'info' | 'ok'; label: string; time: string; items: AlertItem[]; category: 'targets' | 'indicators' | 'observations' };
+    // `hint` is a short plain-English gloss shown under the label — currently
+    // only the fundamentals cards use it, since those metrics need context
+    type AlertGroup = { id: string; level: 'urgent' | 'warn' | 'info' | 'ok'; label: string; time: string; items: AlertItem[]; category: 'targets' | 'indicators' | 'observations' | 'fundamentals'; hint?: string };
     const groups: AlertGroup[] = [];
     const activeSet = new Set(activeSymbols);
 
@@ -506,7 +712,12 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
         const ind      = rec.indicators ?? {};
         const isActive = activeSet.has(rec.symbol);
 
-        const rsi    = ind.rsi           != null ? +ind.rsi           : null;
+        // Prefer the Wilder-smoothed RSI that drives the Overbought/Oversold
+        // cards (/api/portfolio/cache/rsi-data). The /all-active indicator uses
+        // a different, unsmoothed formula, so reading both made the scenario
+        // thresholds and the RSI cards disagree for the same symbol.
+        const rsiShared = (rsiData as Record<string, number> | undefined)?.[rec.symbol];
+        const rsi    = rsiShared != null ? +rsiShared : (ind.rsi != null ? +ind.rsi : null);
         const mom5   = ind.momentum5     != null ? +ind.momentum5     : null;
         const mom20  = ind.momentum20    != null ? +ind.momentum20    : null;
         const mom252 = ind.momentum252   != null ? +ind.momentum252   : null;
@@ -665,10 +876,13 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     // Both blocks feed into shared nearTargetItems / exitItems pushed at the end.
     const nearTargetItems: AlertItem[] = [];
     const exitItems:       AlertItem[] = [];
+    // Set when an item's target was invented from cost basis rather than set by
+    // the user or derived from an analyst figure — those get a ≈ marker
+    let nearTargetEstimated = false;
+    let exitEstimated       = false;
 
     // Price targets (user-set or analyst) — approaching or already exceeded
     if (latestPortfolio?.holdings) {
-      const FALLBACK_RATE = 1.38;
       let storedTargets: Record<string, number> = {};
       try { storedTargets = JSON.parse(localStorage.getItem('timing-user-targets') ?? '{}'); } catch {}
       const analystTargets = analystTargetsData?.targets ?? {};
@@ -680,24 +894,30 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
         if (!cadPrice) return;
 
         let targetCAD: number | null = null;
+        let estimated = false; // true = target invented from cost basis
         if (storedTargets[h.symbol] != null) {
           targetCAD = storedTargets[h.symbol];
-        } else if (analystTargets[h.symbol]?.targetMean != null) {
-          targetCAD = analystTargets[h.symbol].targetMean * FALLBACK_RATE;
+        } else if (analystTargets[h.symbol]?.targetMeanCAD != null) {
+          targetCAD = analystTargets[h.symbol].targetMeanCAD;
         } else {
           // Fallback: avgCost × 1.5 (mirrors PriceTargetsCard default target)
           // Derive avgCost in CAD: currentValue - unrealizedPnL = total invested (CAD)
+          // Only uncovered names (ETFs, micro-caps) land here — mark it so it
+          // isn't read as analysis
           const totalInvestedCAD = (h.currentValue ?? 0) - (h.unrealizedPnL ?? 0);
           const avgCostCAD = (h.quantity ?? 0) > 0 ? totalInvestedCAD / h.quantity : 0;
-          if (avgCostCAD > 0) targetCAD = avgCostCAD * 1.5;
+          if (avgCostCAD > 0) { targetCAD = avgCostCAD * 1.5; estimated = true; }
         }
         if (targetCAD == null || targetCAD <= 0) return;
 
+        const mark = estimated ? '≈' : '';
         const pctToTarget = ((targetCAD - cadPrice) / cadPrice) * 100;
         if (pctToTarget >= 0 && pctToTarget <= 5) {
-          nearTargetItems.push({ symbol: h.symbol, detail: `${pctToTarget.toFixed(1)}% away`, active: true });
+          nearTargetItems.push({ symbol: h.symbol, detail: `${mark}${pctToTarget.toFixed(1)}% away`, active: true });
+          if (estimated) nearTargetEstimated = true;
         } else if (pctToTarget < 0) {
-          exitItems.push({ symbol: h.symbol, detail: `+${Math.abs(pctToTarget).toFixed(0)}% over`, active: true });
+          exitItems.push({ symbol: h.symbol, detail: `${mark}+${Math.abs(pctToTarget).toFixed(0)}% over`, active: true });
+          if (estimated) exitEstimated = true;
         }
       });
     }
@@ -712,42 +932,19 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
         .reduce((s, h) => s + (h.currentValue || 0), 0);
       const pctDenom = sleeveCV > 0 ? sleeveCV : totalCV;
       if (totalCV > 0) {
-        let posOverrides: Record<string, any> = {};
-        try { posOverrides = JSON.parse(localStorage.getItem('portfolio-framework-overrides') ?? '{}'); } catch {}
-
-        // Inline resolve: apply localStorage overrides on top of POSITION_ROLES
-        // Mirrors FrameworkAllocationView: also handles override-only symbols (no POSITION_ROLES entry)
-        const resolvefw = (sym: string): PositionFramework | null => {
-          const base = POSITION_ROLES[sym];
-          const ov = posOverrides[sym];
-          if (!base) {
-            if (!ov?.role) return null;
-            const rule = SIZING_RULES[ov.role as PositionRole];
-            return {
-              sector: ov.sector ?? 'Unknown',
-              role: ov.role as PositionRole,
-              targetMin: rule.min, targetMax: rule.max,
-              verdict: ov.verdict === null ? undefined : ov.verdict,
-              buildTarget: ov.buildTarget ?? undefined,
-            };
-          }
-          if (!ov) return base;
-          const role: PositionRole = ov.role ?? base.role;
-          const rule = SIZING_RULES[role];
-          return {
-            ...base, role,
-            sector: ov.sector ?? base.sector,
-            targetMin: rule.min, targetMax: rule.max,
-            buildTarget: 'buildTarget' in ov ? (ov.buildTarget ?? undefined) : (ov.role ? undefined : base.buildTarget),
-            verdict: 'verdict' in ov ? (ov.verdict ?? undefined) : base.verdict,
-          };
-        };
+        const posOverrides = loadFrameworkOverrides();
+        const resolvefw = (sym: string) => resolveFramework(sym, posOverrides);
 
         const underweight: AlertItem[] = [];
         const building:    AlertItem[] = [];
         const overweight:  AlertItem[] = [];
         const trimming:    AlertItem[] = [];
         const decide:      AlertItem[] = [];
+        const subscale:    AlertItem[] = [];
+        // sleeve-level aggregates, checked after the per-position pass
+        const sleevePct: Record<string, number> = { Anchor: 0, Speculative: 0, queue: 0 };
+        let anchorCount = 0;
+        let liveCount = 0;
 
         holdings.forEach((h: any) => {
           const held = (h.quantity || 0) > 1e-6;
@@ -757,7 +954,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
           const pct = ((h.currentValue || 0) / pctDenom) * 100;
 
           if (fw.verdict === 'sell') {
-            const ec = posOverrides[h.symbol]?.exitCondition as { type: 'now' | 'pnl' | 'custom'; pnlPct?: number; breakeven?: boolean; note?: string } | undefined;
+            const ec = fw.exitCondition;
 
             if (!ec || ec.type === 'now') {
               exitItems.push({ symbol: h.symbol, detail: 'exit NOW', active: true });
@@ -785,20 +982,85 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
             }
           } else if (fw.verdict === 'decide') {
             decide.push({ symbol: h.symbol, detail: 'decide', active: true });
-          } else if (fw.buildTarget) {
-            if (pct < fw.buildTarget - 0.5)
-              building.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}%→${fw.buildTarget}%`, active: true });
-            else if (pct > fw.buildTarget + 0.5)
-              trimming.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}%↓${fw.buildTarget}%`, active: true });
           } else {
-            if (pct < fw.targetMin - 0.5)
-              underweight.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}→${fw.targetMin}%`, active: true });
-            else if (pct > fw.targetMax + 1)
-              overweight.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}↑${fw.targetMax}%`, active: true });
+            liveCount++;
+            sleevePct[fw.role ?? 'queue'] += pct;
+            if (fw.role === 'Anchor') anchorCount++;
+
+            if (fw.role === null) {
+              // Review queue — surfaces once its date passes, not before
+              if (isPastReview(fw.reviewBy)) {
+                decide.push({ symbol: h.symbol, detail: 'review due', active: true });
+              }
+            } else if (fw.buildTarget) {
+              if (pct < fw.buildTarget - 0.5)
+                building.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}%→${fw.buildTarget}%`, active: true });
+              else if (pct > fw.buildTarget + 0.5)
+                trimming.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}%↓${fw.buildTarget}%`, active: true });
+            } else if (fw.capPct != null && pct > fw.capPct + 1) {
+              overweight.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}↑${fw.capPct}%`, active: true });
+            } else if (fw.floorPct != null && pct < fw.floorPct - 0.5) {
+              // "Subscale", not "underweight": the action is size up or exit,
+              // never simply buy more.
+              subscale.push({ symbol: h.symbol, detail: `${pct.toFixed(1)}→${fw.floorPct}%`, active: true });
+            }
           }
         });
 
+        // ── Sleeve-level breaches ──────────────────────────────────────────
+        // Items must be real tickers so click-through still selects something.
+        const anchorFloor = ROLE_TIERS.Anchor.sleeve.floor;
+        const specCap     = ROLE_TIERS.Speculative.sleeve.cap;
+        const biggest = (role: PositionRole | null, n: number) => holdings
+          .filter((h: any) => (h.quantity || 0) > 1e-6)
+          .map((h: any) => ({ h, fw: resolvefw(h.symbol) }))
+          .filter((x: any) => x.fw && !x.fw.verdict && (x.fw.role ?? null) === role)
+          .sort((a: any, b: any) => (b.h.currentValue || 0) - (a.h.currentValue || 0))
+          .slice(0, n)
+          .map((x: any) => ({
+            symbol: x.h.symbol,
+            detail: `${(((x.h.currentValue || 0) / pctDenom) * 100).toFixed(1)}%`,
+            active: true,
+          }));
+
+        if (anchorFloor != null && sleevePct.Anchor < anchorFloor) {
+          groups.push({
+            id: 'alloc-anchor-floor', level: 'warn', time: 'alloc', category: 'targets',
+            label: `Anchor sleeve ${sleevePct.Anchor.toFixed(0)}% < ${anchorFloor}%`,
+            items: biggest('Anchor', 5),
+          });
+        }
+        if (specCap != null && sleevePct.Speculative > specCap) {
+          groups.push({
+            id: 'alloc-spec-cap', level: 'warn', time: 'alloc', category: 'targets',
+            label: `Speculative sleeve ${sleevePct.Speculative.toFixed(0)}% > ${specCap}%`,
+            items: biggest('Speculative', 5),
+          });
+        }
+        if (sleevePct.queue > QUEUE_POLICY.sleeveCap) {
+          groups.push({
+            id: 'alloc-queue-cap', level: 'warn', time: 'alloc', category: 'observations',
+            label: `Review queue ${sleevePct.queue.toFixed(0)}% > ${QUEUE_POLICY.sleeveCap}%`,
+            items: biggest(null, 5),
+          });
+        }
+        if (liveCount > TOTAL_POSITION_CAP) {
+          groups.push({
+            id: 'alloc-count', level: 'warn', time: 'alloc', category: 'observations',
+            label: `${liveCount} positions > cap ${TOTAL_POSITION_CAP}`,
+            items: biggest('Speculative', 5),
+          });
+        }
+        if (anchorCount > 0 && anchorCount < minAnchorsNeeded()) {
+          groups.push({
+            id: 'alloc-anchor-count', level: 'info', time: 'alloc', category: 'targets',
+            label: `${anchorCount} anchors — floor needs ${minAnchorsNeeded()}`,
+            items: biggest('Anchor', 5),
+          });
+        }
+
         if (underweight.length || building.length) groups.push({ id: 'alloc-uw',   level: 'info',   label: 'Underweight', time: 'alloc',   items: [...underweight, ...building], category: 'targets'      });
+        if (subscale.length)    groups.push({ id: 'alloc-sub',  level: 'warn',   label: 'Subscale — size up or exit', time: 'alloc', items: subscale, category: 'targets' });
         if (overweight.length)  groups.push({ id: 'alloc-ow',   level: 'warn',   label: 'Overweight',  time: 'alloc',   items: overweight, category: 'targets'      });
         if (trimming.length)    groups.push({ id: 'alloc-trim', level: 'warn',   label: 'Trim target', time: 'alloc',   items: trimming,   category: 'observations' });
         if (decide.length)      groups.push({ id: 'alloc-dec',  level: 'warn',   label: 'Decide',      time: 'verdict', items: decide,     category: 'observations' });
@@ -806,39 +1068,240 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     }
 
     // Push Near Target and Exit after both blocks have contributed
-    if (nearTargetItems.length) groups.push({ id: 'near-target', level: 'warn',   label: 'Near Target', time: 'target', items: nearTargetItems, category: 'targets'      });
-    if (exitItems.length)       groups.push({ id: 'alloc-exit',  level: 'urgent', label: 'Exit',        time: 'now',    items: exitItems,       category: 'targets'      });
+    // nearTargetItems/exitItems are fed by BOTH the price-target block and the
+    // framework-verdict block, so a symbol with a user target AND a sell verdict
+    // (e.g. PBLS) lands in the same array twice. Keep the first occurrence.
+    const dedupeBySymbol = (items: AlertItem[]) => {
+      const seen = new Set<string>();
+      return items.filter(i => (seen.has(i.symbol) ? false : (seen.add(i.symbol), true)));
+    };
+    const nearTargetFinal = dedupeBySymbol(nearTargetItems);
+    const exitFinal       = dedupeBySymbol(exitItems);
+
+    const ESTIMATE_HINT = '≈ target estimated from cost basis, not an analyst figure';
+    if (nearTargetFinal.length) groups.push({ id: 'near-target', level: 'warn',   label: 'Near Target', time: 'target', items: nearTargetFinal, category: 'targets', ...(nearTargetEstimated ? { hint: ESTIMATE_HINT } : {}) });
+    if (exitFinal.length)       groups.push({ id: 'alloc-exit',  level: 'urgent', label: 'Exit',        time: 'now',    items: exitFinal,       category: 'targets', ...(exitEstimated       ? { hint: ESTIMATE_HINT } : {}) });
+
+    // ── Fundamentals checklist (see /fundamentals for the full scorecard) ────
+    if (qualityScoresData?.results) {
+      const review:    AlertItem[] = [];
+      const strong:    AlertItem[] = [];
+      const weak:      AlertItem[] = [];
+
+      // Unrealized P&L per symbol, for the review-candidate test below
+      const pnlOf = new Map<string, number>();
+      for (const h of (latestPortfolio?.holdings as any[] ?? [])) {
+        const cost = (h.currentValue ?? 0) - (h.unrealizedPnL ?? 0);
+        if (cost > 0) pnlOf.set(h.symbol, (h.unrealizedPnL ?? 0) / cost);
+      }
+      const cashGap:   AlertItem[] = [];
+      const levered:   AlertItem[] = [];
+      const pricedRich:AlertItem[] = [];
+      const declining: AlertItem[] = [];
+
+      const pctOf = (v: number | null | undefined, suffix = '%') =>
+        v == null ? null : `${(v * 100).toFixed(0)}${suffix}`;
+
+      Object.entries(qualityScoresData.results as Record<string, any>).forEach(([sym, r]) => {
+        if (!r?.checks || !r?.score) return; // excluded (ETF/crypto) or errored
+        const isActive = activeSet.has(sym);
+        const { passed, total } = r.score;
+        const m = r.metrics ?? {};
+
+        // Only judge the headline score when enough checks actually resolved
+        if (total >= 6) {
+          const frac = passed / total;
+          if (frac >= 0.75)      strong.push({ symbol: sym, detail: `${passed}/${total}`, active: isActive });
+          else if (frac <= 0.35) weak.push({   symbol: sym, detail: `${passed}/${total}`, active: isActive });
+
+          // Weak business AND materially underwater. Not a signal — the two
+          // facts together are the case for a deliberate look, which neither
+          // the directional cards nor the quality score surfaces on its own.
+          const pnl = pnlOf.get(sym);
+          if (isActive && frac <= 0.35 && pnl != null && pnl <= -0.20) {
+            review.push({ symbol: sym, detail: `${passed}/${total} · ${(pnl * 100).toFixed(0)}%`, active: true });
+          }
+        }
+
+        if (r.checks.fcfConversion?.status === 'fail')
+          // null ratio (cumulative NI ≤ 0) or a negative one both mean the same
+          // thing here — cash burn, not a meaningful percentage
+          cashGap.push({ symbol: sym, detail: (m.fcfToNi == null || m.fcfToNi < 0) ? 'FCF<0' : pctOf(m.fcfToNi)!, active: isActive });
+        if (r.checks.balanceSheet?.status === 'fail')
+          levered.push({ symbol: sym, detail: m.netDebtToEbitda != null ? `${m.netDebtToEbitda.toFixed(1)}× EBITDA` : 'levered', active: isActive });
+        if (r.checks.reverseDcf?.status === 'fail')
+          pricedRich.push({ symbol: sym, detail: pctOf(m.impliedGrowth, '%/yr') ?? 'rich', active: isActive });
+        if (r.checks.incrementalRoic?.status === 'fail')
+          declining.push({ symbol: sym, detail: pctOf(m.incrementalRoic) ?? 'falling', active: isActive });
+      });
+
+      if (review.length)     groups.push({ id: 'fund-review',  level: 'warn', label: 'Review Candidate',  time: 'quality+P&L', items: review,    category: 'fundamentals', hint: 'weak business AND materially underwater — worth a deliberate look, not a signal' });
+      if (strong.length)     groups.push({ id: 'fund-strong',  level: 'ok',   label: 'High Quality',      time: 'checklist',  items: strong,     category: 'fundamentals', hint: 'passes most checks — score / applicable' });
+      if (weak.length)       groups.push({ id: 'fund-weak',    level: 'warn', label: 'Weak Fundamentals', time: 'checklist',  items: weak,       category: 'fundamentals', hint: 'fails most checks — score / applicable' });
+      if (cashGap.length)    groups.push({ id: 'fund-cash',    level: 'warn', label: 'Cash Flow Gap',     time: 'FCF vs NI',  items: cashGap,    category: 'fundamentals', hint: 'profits not backed by cash · lower = worse' });
+      if (levered.length)    groups.push({ id: 'fund-lev',     level: 'warn', label: 'Leverage',          time: 'net debt',   items: levered,    category: 'fundamentals', hint: 'years of EBITDA to clear debt · "levered" = no EBITDA' });
+      if (declining.length)  groups.push({ id: 'fund-roic',    level: 'info', label: 'Declining Returns', time: 'inc. ROIC',  items: declining,  category: 'fundamentals', hint: 'new capital earning less than the old' });
+      if (pricedRich.length) groups.push({ id: 'fund-rich',    level: 'info', label: 'Priced for Growth', time: 'reverse DCF',items: pricedRich, category: 'fundamentals', hint: 'FCF growth needed for a 10%/yr return' });
+    }
 
     return groups;
-  }, [rsiData, activeSymbols, dailyChangesData, latestPortfolio, upcomingEvents, analystTargetsData, timingRecsData, fibBatchData, alertsKey]);
+  }, [rsiData, activeSymbols, dailyChangesData, latestPortfolio, upcomingEvents, analystTargetsData, timingRecsData, fibBatchData, qualityScoresData, alertsKey]);
+
+  // ── Confluence primitives ──────────────────────────────────────────────────
+  // Single source of truth shared by the sidebar render and the arrow-key
+  // cycling below, so the two candidate lists can never drift apart.
+  // Only `active` (currently held) items count: a sold-out position may still
+  // appear in a card for context, but must not influence ranking or become a
+  // chip — it isn't actionable.
+  const confluence = useMemo(() => {
+    // Fundamentals are deliberately excluded from the vote: they are slow-moving
+    // structural facts, not timing signals. They stay visible as context.
+    const groupsFor = (sym: string) =>
+      actionAlerts.filter(g => g.category !== 'fundamentals' && g.items.some(i => i.symbol === sym && i.active));
+
+    // Every held symbol carrying at least one directional card
+    const candidates = new Set<string>();
+    for (const g of actionAlerts) {
+      if (!FAMILY_OF[g.id]) continue;
+      for (const i of g.items) if (i.active) candidates.add(i.symbol);
+    }
+
+    const cryptoHoldingSymbols = new Set(
+      (latestPortfolio?.holdings as any[] ?? [])
+        .filter((h: any) => h.type === 'c')
+        .map((h: any) => h.symbol as string)
+    );
+
+    type Evidence = {
+      direction: 'buy' | 'sell' | 'mixed';
+      conviction: number;
+      agreement: number;
+      buyFamilies: EvidenceFamily[];
+      sellFamilies: EvidenceFamily[];
+      winning: EvidenceFamily[];
+      /** The symbol's record after past dips under the 200 EMA; null above it. */
+      dip: DipHistory | null;
+      /** Buy families carried only by dip cards — the ones `dip` scaled. */
+      dipFamilies: EvidenceFamily[];
+      /** Dip families dropped from the vote because the record failed. */
+      vetoed: EvidenceFamily[];
+    };
+    const evidence = new Map<string, Evidence>();
+    const trimPolicy = loadTrimPolicy();
+    const dipInd: Record<string, TrimIndicators> = (dipHistoryData as any)?.bySymbol ?? {};
+
+    for (const sym of Array.from(candidates)) {
+      const buyFams  = new Set<EvidenceFamily>();
+      const sellFams = new Set<EvidenceFamily>();
+      // Buy families with at least one card that is NOT a dip thesis — those
+      // stand on their own and are never scaled by the dip record
+      const nonDipBuy = new Set<EvidenceFamily>();
+      for (const g of groupsFor(sym)) {
+        const m = FAMILY_OF[g.id];
+        if (!m) continue;
+        (m.dir === 'buy' ? buyFams : sellFams).add(m.family); // a family votes once
+        if (m.dir === 'buy' && !DIP_CARD_IDS.has(g.id)) nonDipBuy.add(m.family);
+      }
+
+      const dip = dipHistoryVerdict(trimPolicy, dipInd[sym]);
+      const dipFamilies = Array.from(buyFams).filter(f => !nonDipBuy.has(f));
+      const vetoed: EvidenceFamily[] = [];
+      if (dip && dip.multiplier === 0) {
+        // Vetoed families leave the vote entirely, so they can't make up the
+        // "two families agree" bar either
+        for (const f of dipFamilies) { buyFams.delete(f); vetoed.push(f); }
+      }
+      const famW = (f: EvidenceFamily, dir: 'buy' | 'sell') =>
+        FAMILY_WEIGHT[f] * (dir === 'buy' && dip && dipFamilies.includes(f) ? dip.multiplier : 1);
+      const buyW  = Array.from(buyFams).reduce((s, f) => s + famW(f, 'buy'), 0);
+      const sellW = Array.from(sellFams).reduce((s, f) => s + famW(f, 'sell'), 0);
+      const net = buyW - sellW;
+      const total = buyW + sellW;
+      // 1.0 when every line agrees, 0 when perfectly split
+      const agreement = total > 0 ? Math.abs(net) / total : 0;
+      const direction: Evidence['direction'] = net > 0 ? 'buy' : net < 0 ? 'sell' : 'mixed';
+      const winning = Array.from(net > 0 ? buyFams : net < 0 ? sellFams : []);
+
+      // Confirmation nudges — not families, just corroboration that a bullish
+      // turn is already under way. Only applied when the read is already bullish.
+      let confirmation = 0;
+      if (direction === 'buy') {
+        const raw   = (dailyChangesData as any)?.[sym];
+        const today = Array.isArray(raw) ? raw[raw.length - 1] : (typeof raw === 'number' ? raw : null);
+        if (today != null && today > 0) confirmation += 0.5;
+        const rec   = (timingRecsData as any)?.recommendations?.find((r: any) => r.symbol === sym);
+        const mom20 = rec?.indicators?.momentum20;
+        const d200  = rec?.indicators?.distanceFromMA200 != null ? parseFloat(rec.indicators.distanceFromMA200) : null;
+        if (mom20 != null && +mom20 > 3 && d200 != null && d200 < 0) confirmation += 0.5;
+      }
+
+      // Contradiction discount: a perfectly split read scores 0 no matter how
+      // many cards fired — that isn't an indication, it's noise.
+      const conviction = (Math.abs(net) + confirmation) * agreement;
+
+      evidence.set(sym, {
+        direction, conviction, agreement,
+        buyFamilies: Array.from(buyFams), sellFamilies: Array.from(sellFams), winning,
+        dip, dipFamilies: dipFamilies.filter(f => !vetoed.includes(f)), vetoed,
+      });
+    }
+
+    // Qualifies when two independent families agree, OR when it's your own
+    // explicit decision (a sizing or exit call stands on its own).
+    const syms = Array.from(candidates)
+      .filter(s => !cryptoHoldingSymbols.has(s) || s === 'BTC' || s === 'ETH')
+      .filter(s => {
+        const w = evidence.get(s)?.winning ?? [];
+        return w.length >= 2 || w.includes('sizing') || w.includes('exit');
+      })
+      .sort((a, b) => (evidence.get(b)!.conviction - evidence.get(a)!.conviction) || a.localeCompare(b));
+
+    // Unrealized P&L as a fraction of cost — shown as tooltip context only.
+    // A trim is a concentration call, so it stays valid whether you're up or
+    // down; but the P&L changes how you'd act on it (and its tax treatment).
+    const pnlPct = new Map<string, number>();
+    for (const h of (latestPortfolio?.holdings as any[] ?? [])) {
+      const cost = (h.currentValue ?? 0) - (h.unrealizedPnL ?? 0);
+      if (cost > 0) pnlPct.set(h.symbol, (h.unrealizedPnL ?? 0) / cost);
+    }
+
+    return { evidence, groupsFor, syms, pnlPct };
+  }, [actionAlerts, latestPortfolio, dailyChangesData, timingRecsData, dipHistoryData]);
+
+  // Distinct actionable tickers + worst severity present. The badge used to
+  // show the number of *cards*, always in red regardless of what they said.
+  const alertSummary = useMemo(() => {
+    const syms = new Set<string>();
+    let level: 'urgent' | 'warn' | 'info' | 'ok' = 'ok';
+    for (const g of actionAlerts) {
+      for (const i of g.items) if (i.active) syms.add(i.symbol);
+      if (g.level === 'urgent') level = 'urgent';
+      else if (g.level === 'warn' && level !== 'urgent') level = 'warn';
+      else if (g.level === 'info' && level !== 'urgent' && level !== 'warn') level = 'info';
+    }
+    return { count: syms.size, level };
+  }, [actionAlerts]);
+
+  // Age of the OLDEST data behind the alerts — the cards are fed by queries
+  // with 5–60 minute stale windows, so they are not one moment in time.
+  const alertsDataAgeMin = (() => {
+    const ts = ALERT_QUERY_KEYS
+      .flatMap(k => queryClient.getQueryCache().findAll(k).map(q => q.state.dataUpdatedAt))
+      .filter((t): t is number => typeof t === 'number' && t > 0);
+    if (!ts.length) return null;
+    return Math.max(0, Math.floor((nowMs - Math.min(...ts)) / 60000));
+  })();
 
   // Arrow-key cycling through confluence tickers
   useEffect(() => {
     if (!confluenceSel) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      const targetSyms = new Set(actionAlerts.filter(g => g.category === 'targets').flatMap(g => g.items.map(i => i.symbol)));
-      const indSyms    = new Set(actionAlerts.filter(g => g.category === 'indicators').flatMap(g => g.items.map(i => i.symbol)));
-      const obsSyms    = new Set(actionAlerts.filter(g => g.category === 'observations').flatMap(g => g.items.map(i => i.symbol)));
-      const SIG_IDS  = new Set(['sig-dip', 'sig-recovery', 'sig-prime', 'sig-value', 'sig-trend', 'sig-reversal']);
-      const bullSyms = new Set(
-        actionAlerts.filter(g => SIG_IDS.has(g.id)).flatMap(g => g.items.map(i => i.symbol))
-          .filter(sym => actionAlerts.filter(g => g.items.some(i => i.symbol === sym)).length >= 2)
-      );
-      const syms = Array.from(new Set([
-        ...Array.from(bullSyms),
-        ...Array.from(targetSyms).filter(s => indSyms.has(s) || obsSyms.has(s)),
-      ])).sort((a, b) => {
-        const secA = [targetSyms.has(a), indSyms.has(a), obsSyms.has(a)].filter(Boolean).length;
-        const secB = [targetSyms.has(b), indSyms.has(b), obsSyms.has(b)].filter(Boolean).length;
-        if (secB !== secA) return secB - secA;
-        const cardsA = actionAlerts.filter(g => g.items.some(i => i.symbol === a)).length;
-        const cardsB = actionAlerts.filter(g => g.items.some(i => i.symbol === b)).length;
-        return cardsB - cardsA;
-      });
+      const syms = confluence.syms;
       if (syms.length < 2) return;
       e.preventDefault();
       const idx = syms.indexOf(confluenceSel);
+      if (idx === -1) { setConfluenceSel(syms[0]); return; } // selection no longer qualifies
       const next = e.key === 'ArrowRight'
         ? syms[(idx + 1) % syms.length]
         : syms[(idx - 1 + syms.length) % syms.length];
@@ -846,10 +1309,18 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [confluenceSel, actionAlerts]);
+  }, [confluenceSel, confluence]);
 
   const fmtCAD = (v: number) =>
     new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 }).format(v);
+
+  // Compact currency for tight rows: $875 / $3.7k / $1.2M
+  const fmtShort = (v: number) => {
+    const a = Math.abs(v), s = v < 0 ? '-' : '';
+    if (a >= 1e6)  return `${s}$${(a / 1e6).toFixed(1)}M`;
+    if (a >= 1000) return `${s}$${(a / 1000).toFixed(1)}k`;
+    return `${s}$${Math.round(a)}`;
+  };
 
   const currentPage = (() => {
     const all = [...navigation.filter(i => !('type' in i)) as NavigationItem[], ...adminItems];
@@ -946,6 +1417,9 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
         flexDirection: 'column',
         overflow: 'hidden',
       }}>
+        {/* Market state: context for everything below it */}
+        <MarketStateGauge />
+
         {/* Total Portfolio section */}
         <div style={{ padding: '14px 16px 16px', borderBottom: '1px solid #1e2535', flexShrink: 0 }}>
           <div style={{ fontFamily: mono, fontSize: '11px', fontWeight: 700, letterSpacing: '0.14em', color: '#4a5568', textTransform: 'uppercase' as const, marginBottom: '12px' }}>
@@ -1060,20 +1534,44 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
         {/* Cache health grid */}
         {activeSymbols.length > 0 && (() => {
           const freshness: Record<string, string | null> = cacheFreshnessData?.freshness || {};
+          // The server decides "current", because the answer depends on the
+          // market clock: an official close does not go stale overnight, so a
+          // flat age threshold painted every symbol red all weekend.
+          const status: Record<string, { current: boolean; reason: string; ageMs: number | null }> =
+            cacheFreshnessData?.status || {};
+          const marketOpen: boolean = !!cacheFreshnessData?.marketOpen;
           const FIFTEEN_MIN = 15 * 60 * 1000;
           const now = nowMs;
+          const REASON_TEXT: Record<string, string> = {
+            'live': 'live',
+            'stale': 'stale',
+            'closed-have-close': 'at close',
+            'closed-missing-close': 'missed close',
+            'nav-current': 'NAV current',
+            'nav-missing': 'NAV behind',
+            'never-fetched': 'no cache',
+          };
           return (
             <div style={{ padding: '10px 16px 12px', borderBottom: '1px solid #1e2535', flexShrink: 0 }}>
               <div style={{ fontFamily: mono, fontSize: '10px', fontWeight: 700, letterSpacing: '0.14em', color: '#4a5568', textTransform: 'uppercase' as const, marginBottom: '8px' }}>
                 Price Cache
+                <span style={{ float: 'right', fontWeight: 400, letterSpacing: '0.08em', color: marketOpen ? '#4ade80' : '#4a5568' }}>
+                  {marketOpen ? 'OPEN' : 'CLOSED'}
+                </span>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(10, minmax(0, 1fr))', gap: '3px' }}>
                 {activeSymbols.map(sym => {
                   const ts = freshness[sym];
                   const age = ts ? now - new Date(ts).getTime() : Infinity;
-                  const fresh = age < FIFTEEN_MIN;
+                  const st = status[sym];
+                  // Fall back to the old age rule only if the server sent no
+                  // status (older build, or symbol absent from the cache)
+                  const fresh = st ? st.current : age < FIFTEEN_MIN;
                   const ageMin = isFinite(age) ? Math.floor(age / 60000) : null;
-                  const tip = ageMin !== null ? `${sym} · ${ageMin}m ago` : `${sym} · no cache`;
+                  const note = st ? REASON_TEXT[st.reason] || st.reason : null;
+                  const tip = ageMin !== null
+                    ? `${sym} · ${note ?? ''}${note ? ' · ' : ''}${ageMin}m ago`
+                    : `${sym} · no cache`;
                   const label = sym.replace(/\.(TO|V|CN)$/, '');
                   return (
                     <div
@@ -1109,7 +1607,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                 </span>
                 <span style={{ display: 'flex', alignItems: 'center', gap: '4px', fontFamily: mono, fontSize: '9px', color: '#4a5568' }}>
                   <span style={{ width: '7px', height: '7px', borderRadius: '1px', backgroundColor: '#ef4444', display: 'inline-block' }} />
-                  stale (&gt;15m)
+                  {marketOpen ? 'stale (>15m)' : 'missing close'}
                 </span>
               </div>
             </div>
@@ -1124,16 +1622,103 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
             { key: 'RRSP',    label: 'RRSP',    tagColor: '#4f8fff', tagBg: 'rgba(79,143,255,0.10)',  tagBorder: 'rgba(79,143,255,0.25)'  },
             { key: 'Non-Reg', label: 'Non-Reg', tagColor: '#e2e8f0', tagBg: 'rgba(226,232,240,0.08)', tagBorder: 'rgba(226,232,240,0.18)' },
           ];
-          const total = accountValues ? Object.values(accountValues).reduce((s, v) => s + v, 0) : 0;
+          // Pills that switch a group in/out of the P&L figure below each balance
+          // The knob and colour carry the state, so the label stays a fixed noun — keeps
+          // both pills on the header line at the sidebar's ~256px inner width. Lit means the
+          // group counts toward the P&L, matching the F / C rows appearing on the cards.
+          const pnlToggle = (
+            on: boolean,
+            set: (v: boolean) => void,
+            storageKey: string,
+            noun: string,
+            label: string,
+          ) => (
+            <button
+              key={storageKey}
+              onClick={() => { set(!on); localStorage.setItem(storageKey, String(!on)); }}
+              title={on
+                ? `P&L includes ${noun} — click to exclude`
+                : `P&L excludes ${noun} — click to include`}
+              style={{
+                display: 'flex', alignItems: 'center', gap: '2px',
+                fontFamily: mono, fontSize: '8px', fontWeight: 700, letterSpacing: '0.04em',
+                padding: '1px 4px 1px 2px', borderRadius: '3px', cursor: 'pointer',
+                // Lit = the group is counted in the P&L; dim = held out of it
+                color: on ? '#f59e0b' : '#4a5568',
+                background: on ? 'rgba(245,158,11,0.10)' : '#141820',
+                border: `1px solid ${on ? 'rgba(245,158,11,0.25)' : '#1e2535'}`,
+                whiteSpace: 'nowrap', flexShrink: 0,
+              }}
+            >
+              {on
+                ? <ToggleRight size={12} strokeWidth={2} style={{ flexShrink: 0 }} />
+                : <ToggleLeft  size={12} strokeWidth={2} style={{ flexShrink: 0 }} />}
+              {label}
+            </button>
+          );
           return (
             <div style={{ padding: '10px 16px 12px', borderBottom: '1px solid #1e2535', flexShrink: 0 }}>
-              <div style={{ fontFamily: mono, fontSize: '10px', fontWeight: 700, letterSpacing: '0.14em', color: '#4a5568', textTransform: 'uppercase' as const, marginBottom: '8px' }}>
-                Accounts
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
+                <div style={{ fontFamily: mono, fontSize: '10px', fontWeight: 700, letterSpacing: '0.14em', color: '#4a5568', textTransform: 'uppercase' as const, flexShrink: 0 }}>
+                  Accounts
+                </div>
+                <div style={{ display: 'flex', gap: '3px', marginLeft: 'auto' }}>
+                  {pnlToggle(pnlInclFunds,  setPnlInclFunds,  'sidebar-pnl-incl-funds',  'the BNS index funds', 'FUNDS')}
+                  {pnlToggle(pnlInclCrypto, setPnlInclCrypto, 'sidebar-pnl-incl-crypto', 'crypto',              'CRYPTO')}
+                </div>
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                 {ACCOUNTS.map(({ key, label, tagColor, tagBg, tagBorder }) => {
-                  const val = accountValues?.[key] ?? 0;
-                  const hasVal = accountValues && val > 0;
+                  const a = accountValues?.[key];
+                  const val = a?.value ?? 0;
+                  const hasVal = !!a && val > 0;
+
+                  // The balance above always shows the full account value; the toggles only
+                  // net their group out of the P&L figure below it.
+                  const pnlOf = (b?: Bucket, subtract: (Bucket | undefined)[] = []) => {
+                    if (!b) return null;
+                    let value = b.value, cost = b.cost, realized = b.realized;
+                    let gross = b.gross, sold = b.sold;
+                    for (const g of subtract) {
+                      if (!g) continue;
+                      value -= g.value; cost -= g.cost; realized -= g.realized;
+                      gross -= g.gross; sold -= g.sold;
+                    }
+                    // Total P&L = unrealized on open positions + realized from sales
+                    const unrealized = value - cost;
+                    const pnl = unrealized + realized;
+                    // Same denominator rule the server uses for a holding's totalPnLPercent
+                    const netInvested = gross - sold;
+                    const denom = (pnl >= 0 && netInvested > 0) ? netInvested : gross;
+                    if (denom <= 0) return null;
+                    return { pnl, unrealized, realized, denom, pct: (pnl / denom) * 100 };
+                  };
+
+                  const excluded = [!pnlInclFunds && a?.funds, !pnlInclCrypto && a?.crypto]
+                    .filter(Boolean) as Bucket[];
+                  const p = pnlOf(a, excluded);
+                  const exNote = [!pnlInclFunds && 'BNS index funds', !pnlInclCrypto && 'crypto'].filter(Boolean) as string[];
+                  const tip = (x: NonNullable<ReturnType<typeof pnlOf>>, who: string, note: string[]) =>
+                    `${who}: ${fmtCAD(x.pnl)} — unrealized ${fmtCAD(x.unrealized)} + realized ${fmtCAD(x.realized)}, on ${fmtCAD(x.denom)} invested${
+                      note.length ? ` (excludes ${note.join(' and ')})` : ''}`;
+                  // Softer than the tag palette so the P&L reads as secondary to the balance
+                  const tone = (v: number) => (v >= 0 ? '#34d399' : '#f87171');
+                  const signed = (v: number) => `${v >= 0 ? '+' : '-'}${fmtShort(Math.abs(v))}`;
+
+                  // Component rows. Q/W cover trades with a broker of record; the BNS funds and
+                  // crypto have none, so they need their own rows for these to sum to the total
+                  // above. Each row is disjoint, and a group dropped by a toggle drops its row too.
+                  const parts: { tag: string; name: string; b?: Bucket }[] = [
+                    { tag: 'Q', name: 'Questrade',     b: a?.Q },
+                    { tag: 'W', name: 'Wealthsimple',  b: a?.W },
+                    ...(pnlInclFunds  ? [{ tag: 'F', name: 'BNS index funds', b: a?.funds  }] : []),
+                    ...(pnlInclCrypto ? [{ tag: 'C', name: 'Crypto',          b: a?.crypto }] : []),
+                  ];
+                  const partRows = parts
+                    .map(x => ({ ...x, p: pnlOf(x.b) }))
+                    .filter(r => r.p);
+                  const showParts = hasVal && partRows.length > 1;
+
                   return (
                     <div key={key} style={{
                       padding: '5px 7px', borderRadius: '4px',
@@ -1147,6 +1732,29 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                       <span style={{ fontFamily: mono, fontSize: '11px', fontWeight: 700, color: hasVal ? tagColor : '#2a3445', whiteSpace: 'nowrap' }}>
                         {hasVal ? fmtCAD(val) : '—'}
                       </span>
+                      {hasVal && p && (
+                        <span
+                          title={tip(p, 'Total P&L', exNote)}
+                          style={{ fontFamily: mono, fontSize: '9px', fontWeight: 600, color: tone(p.pnl), whiteSpace: 'nowrap', marginTop: '-1px' }}
+                        >
+                          {signed(p.pnl)} ({Math.abs(p.pct).toFixed(0)}%)
+                        </span>
+                      )}
+                      {showParts && partRows.map(({ tag, name, p: bp }) => (
+                        <div
+                          key={tag}
+                          title={tip(bp!, name, [])}
+                          style={{ display: 'flex', alignItems: 'center', gap: '3px', fontFamily: mono, fontSize: '8px', whiteSpace: 'nowrap' }}
+                        >
+                          <span style={{ color: '#4a5568', fontWeight: 700, flexShrink: 0 }}>{tag}</span>
+                          <span style={{ color: tone(bp!.pnl), fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {signed(bp!.pnl)}
+                          </span>
+                          <span style={{ color: tone(bp!.pnl), fontWeight: 600, flexShrink: 0 }}>
+                            {Math.abs(bp!.pct).toFixed(0)}%
+                          </span>
+                        </div>
+                      ))}
                     </div>
                   );
                 })}
@@ -1300,17 +1908,34 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
             <div style={{ fontFamily: mono, fontSize: '10px', fontWeight: 700, color: '#4a5568', letterSpacing: '0.14em', textTransform: 'uppercase' as const }}>Action Alerts</div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <button
-                onClick={() => setAlertsKey(k => k + 1)}
+                onClick={refreshAlerts}
                 title="Refresh alerts"
                 style={{ background: 'rgba(79,143,255,0.08)', border: '1px solid rgba(79,143,255,0.2)', cursor: 'pointer', padding: '2px 6px', borderRadius: '3px', color: '#4f8fff', lineHeight: 1, fontSize: '12px', fontFamily: mono, transition: 'all 0.15s' }}
                 onMouseEnter={e => { e.currentTarget.style.background = 'rgba(79,143,255,0.18)'; e.currentTarget.style.borderColor = 'rgba(79,143,255,0.45)'; }}
                 onMouseLeave={e => { e.currentTarget.style.background = 'rgba(79,143,255,0.08)'; e.currentTarget.style.borderColor = 'rgba(79,143,255,0.2)'; }}
               >↻</button>
-              {actionAlerts.length > 0 && (
-                <span style={{ fontFamily: mono, fontSize: '9px', fontWeight: 700, padding: '1px 6px', borderRadius: '2px', background: 'rgba(239,68,68,0.12)', color: '#ef4444', border: '1px solid rgba(239,68,68,0.25)' }}>
-                  {actionAlerts.length}
+              {alertsDataAgeMin != null && (
+                <span
+                  title="Age of the oldest data feeding these alerts — cards come from queries with different refresh windows"
+                  style={{ fontFamily: mono, fontSize: '9px', color: alertsDataAgeMin >= 60 ? '#f59e0b' : '#2a3445' }}
+                >
+                  {alertsDataAgeMin}m
                 </span>
               )}
+              {alertSummary.count > 0 && (() => {
+                const c = alertSummary.level === 'urgent' ? '239,68,68'
+                        : alertSummary.level === 'warn'   ? '245,158,11'
+                        : alertSummary.level === 'info'   ? '79,143,255'
+                        : '34,197,94';
+                return (
+                  <span
+                    title={`${alertSummary.count} held tickers with at least one alert`}
+                    style={{ fontFamily: mono, fontSize: '9px', fontWeight: 700, padding: '1px 6px', borderRadius: '2px', background: `rgba(${c},0.12)`, color: `rgb(${c})`, border: `1px solid rgba(${c},0.25)` }}
+                  >
+                    {alertSummary.count}
+                  </span>
+                );
+              })()}
             </div>
           </div>
 
@@ -1330,46 +1955,17 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
               const targetGroups      = actionAlerts.filter(g => g.category === 'targets');
               const indicatorGroups   = actionAlerts.filter(g => g.category === 'indicators');
               const observationGroups = actionAlerts.filter(g => g.category === 'observations');
+              const fundamentalGroups = actionAlerts.filter(g => g.category === 'fundamentals');
 
-              const targetSymbols      = new Set(targetGroups.flatMap(g => g.items.map(i => i.symbol)));
-              const indicatorSymbols   = new Set(indicatorGroups.flatMap(g => g.items.map(i => i.symbol)));
-              const observationSymbols = new Set(observationGroups.flatMap(g => g.items.map(i => i.symbol)));
-
-              // Confluence: multiple independent signals must agree on the same ticker.
-              // Scenario tickers only qualify if they appear in 2+ cards total —
-              // a single scenario card is just a signal, not confluence.
-              // Target tickers (exit, alloc) still need a second signal (unchanged).
-              const SCENARIO_IDS = new Set(['sig-dip', 'sig-recovery', 'sig-prime', 'sig-value', 'sig-trend', 'sig-reversal']);
-              const scenarioSymbols = new Set(
-                actionAlerts.filter(g => SCENARIO_IDS.has(g.id)).flatMap(g => g.items.map(i => i.symbol))
-              );
-              const multiCardScenarioSyms = Array.from(scenarioSymbols).filter(sym =>
-                actionAlerts.filter(g => g.items.some(i => i.symbol === sym)).length >= 2
-              );
-              const cryptoHoldingSymbols = new Set(
-                (latestPortfolio?.holdings as any[] ?? [])
-                  .filter((h: any) => h.type === 'c')
-                  .map((h: any) => h.symbol as string)
-              );
-              const confluenceSyms = Array.from(new Set([
-                ...multiCardScenarioSyms,
-                ...Array.from(targetSymbols).filter(s => indicatorSymbols.has(s) || observationSymbols.has(s)),
-              ])).filter(s => !cryptoHoldingSymbols.has(s) || s === 'BTC' || s === 'ETH')
-              .sort((a, b) => {
-                const secA = [targetSymbols.has(a), indicatorSymbols.has(a), observationSymbols.has(a)].filter(Boolean).length;
-                const secB = [targetSymbols.has(b), indicatorSymbols.has(b), observationSymbols.has(b)].filter(Boolean).length;
-                if (secB !== secA) return secB - secA;
-                const cardsA = actionAlerts.filter(g => g.items.some(i => i.symbol === a)).length;
-                const cardsB = actionAlerts.filter(g => g.items.some(i => i.symbol === b)).length;
-                return cardsB - cardsA;
-              });
+              // Confluence comes from the shared memo above (held positions
+              // only) — the *Groups* above still render every item, including
+              // sold-out ones, so they stay visible as greyed context.
+              const { syms: confluenceSyms } = confluence;
 
               const sel = confluenceSel;
               const filterBySel = (gs: typeof actionAlerts) =>
                 sel ? gs.filter(g => g.items.some(i => i.symbol === sel)) : gs;
 
-              const BUY_IDS  = new Set(['alloc-uw', 'ma-below200', 'ma-below50', 'rsi-os', 'fib-golden', 'fib-support', 'sig-dip', 'sig-recovery', 'sig-prime', 'sig-value', 'sig-trend', 'sig-reversal']);
-              const SELL_IDS = new Set(['alloc-ow', 'alloc-exit', 'alloc-trim', 'rsi-ob', 'near-target']);
               const labelColor = (id: string) =>
                 BUY_IDS.has(id)  ? '#4ade80' :
                 SELL_IDS.has(id) ? '#f87171' :
@@ -1380,16 +1976,39 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                 const lc = labelColor(group.id);
                 return (
                   <div key={`${group.id}-${sel ?? ''}`} style={{ background: colors.bg, border: `1px solid ${colors.border}`, borderRadius: '4px', padding: '6px 9px', animation: sel ? '_cardIn 0.18s cubic-bezier(0.4,0,0.2,1) both' : 'none' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: group.items.length ? '5px' : 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: group.hint ? '2px' : group.items.length ? '5px' : 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <span style={{ width: '5px', height: '5px', borderRadius: '50%', flexShrink: 0, backgroundColor: lc }} />
                         <span style={{ fontFamily: mono, fontSize: '10px', fontWeight: 700, color: lc, letterSpacing: '0.04em' }}>{group.label}</span>
                       </div>
                       <span style={{ fontFamily: mono, fontSize: '9px', color: colors.text }}>{group.time}</span>
                     </div>
-                    {group.items.length > 0 && (
-                      <div style={{ display: 'flex', flexWrap: 'wrap' as const, gap: '3px', paddingLeft: '11px' }}>
-                        {group.items.map(item => {
+                    {group.hint && (
+                      <div style={{ fontFamily: mono, fontSize: '9px', color: '#64748b', paddingLeft: '11px', marginBottom: group.items.length ? '5px' : 0, lineHeight: 1.35 }}>
+                        {group.hint}
+                      </div>
+                    )}
+                    {group.items.length > 0 && (() => {
+                      // With a ticker selected, show only a window around it —
+                      // the rest of the card is greyed-out noise at that point.
+                      let shown = group.items, before = 0, after = 0;
+                      if (sel) {
+                        const idx = group.items.findIndex(i => i.symbol === sel);
+                        if (idx !== -1) {
+                          const start = Math.max(0, idx - 2);
+                          const end   = Math.min(group.items.length, idx + 3);
+                          shown  = group.items.slice(start, end);
+                          before = start;
+                          after  = group.items.length - end;
+                        }
+                      }
+                      const more = (n: number, key: string) => (
+                        <span key={key} style={{ fontFamily: mono, fontSize: '9px', color: '#2a3445', alignSelf: 'center', padding: '0 2px' }}>⋯{n}</span>
+                      );
+                      return (
+                      <div style={{ display: 'flex', flexWrap: 'wrap' as const, gap: '3px', paddingLeft: '11px', alignItems: 'center' }}>
+                        {before > 0 && more(before, '_b')}
+                        {shown.map(item => {
                           const isPurple  = sel === item.symbol;
                           const isGreyed  = sel !== null && sel !== item.symbol;
                           const bg        = isPurple ? 'rgba(168,85,247,0.15)' : isGreyed ? 'rgba(148,163,184,0.05)' : item.active ? colors.pill : 'rgba(148,163,184,0.10)';
@@ -1403,8 +2022,10 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                             </span>
                           );
                         })}
+                        {after > 0 && more(after, '_a')}
                       </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 );
               };
@@ -1438,69 +2059,88 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                       <div style={{ fontFamily: mono, fontSize: '9px', fontWeight: 700, color: '#00d4aa', letterSpacing: '0.14em', textTransform: 'uppercase' as const, padding: '4px 0', display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: '#00d4aa', flexShrink: 0 }} />
                         Confluence
-                        <span style={{ fontFamily: mono, fontSize: '9px', fontWeight: 700, padding: '1px 5px', borderRadius: '2px', background: 'rgba(0,212,170,0.12)', color: '#00d4aa', border: '1px solid rgba(0,212,170,0.25)' }}>{confluenceSyms.length}</span>
+                        {(() => {
+                          const evs = confluenceSyms.map(s => confluence.evidence.get(s));
+                          const nb = evs.filter(e => e?.direction === 'buy').length;
+                          const nm = evs.filter(e => e?.direction === 'mixed').length;
+                          const sells = evs.filter(e => e?.direction === 'sell');
+                          const ns = sells.filter(e => e!.winning.includes('exit')).length;
+                          const nt = sells.length - ns;
+                          const pill = (n: number, c: string, letter: string, label: string) => n > 0 && (
+                            <span title={label} style={{ fontFamily: mono, fontSize: '9px', fontWeight: 700, padding: '1px 5px', borderRadius: '2px', background: `rgba(${c},0.12)`, color: `rgb(${c})`, border: `1px solid rgba(${c},0.25)` }}>{n}{letter}</span>
+                          );
+                          return (<>
+                            {pill(nb, '74,222,128', 'B', 'buy')}
+                            {pill(nt, '248,113,113', 'T', 'trim — over your target weight (⌄)')}
+                            {pill(ns, '248,113,113', 'S', 'sell — exit target or verdict (✕)')}
+                            {pill(nm, '245,158,11', 'M', 'mixed — evidence contradicts')}
+                            {(() => {
+                              // Names whose dip-buy votes were vetoed and so no
+                              // longer qualify — otherwise they'd just vanish
+                              const gone = Array.from(confluence.evidence.entries())
+                                .filter(([s, e]) => e.vetoed.length > 0 && !confluenceSyms.includes(s))
+                                .map(([s, e]) => `${s}: ${e.dip!.note}`);
+                              return gone.length > 0 && pill(gone.length, '148,163,184', '✕dip',
+                                `dip-buy vetoed — past dips under the 200 EMA mostly didn't come back:\n${gone.join('\n')}`);
+                            })()}
+                          </>);
+                        })()}
                       </div>
                       <div style={{ background: 'rgba(0,212,170,0.05)', border: '1px solid rgba(0,212,170,0.2)', borderRadius: '4px', padding: '6px 9px', display: 'flex', flexWrap: 'wrap' as const, gap: '4px' }}>
                         {(() => {
-                          const pScore = (sym: string) => {
-                            const symGs = actionAlerts.filter(g => g.items.some(i => i.symbol === sym));
-                            const sec   = [targetSymbols.has(sym), indicatorSymbols.has(sym), observationSymbols.has(sym)].filter(Boolean).length;
-                            const urgentBonus    = symGs.some(g => g.level === 'urgent')                         ? 15 : 0;
-                            const rsiBonus       = symGs.some(g => g.id === 'rsi-os' || g.id === 'rsi-ob')       ?  8 : 0;
-                            const nearBonus      = symGs.some(g => g.id === 'near-target')                        ?  5 : 0;
-                            // Scenario card bonuses — each scenario a ticker appears in adds weight
-                            const scenarioIds    = ['sig-dip', 'sig-recovery', 'sig-prime', 'sig-value', 'sig-trend', 'sig-reversal'] as const;
-                            const scenarioCount  = scenarioIds.filter(id => symGs.some(g => g.id === id)).length;
-                            const scenarioBonus  = scenarioCount * 6;
-                            // Recovery bonus: below 200MA with positive daily change = early momentum
-                            const recoveryBonus  = (() => {
-                              if (!symGs.some(g => g.id === 'sig-recovery' || g.id === 'ma-below200')) return 0;
-                              const raw    = (dailyChangesData as any)?.[sym];
-                              const recent = Array.isArray(raw) ? raw[raw.length - 1] : (typeof raw === 'number' ? raw : null);
-                              return recent != null && recent > 0 ? 6 : 0;
-                            })();
-                            // Momentum alignment: positive 20d momentum while below 200MA = early recovery
-                            const timingRec     = (timingRecsData as any)?.recommendations?.find((r: any) => r.symbol === sym);
-                            const mom20v        = timingRec?.indicators?.momentum20;
-                            const d200raw       = timingRec?.indicators?.distanceFromMA200;
-                            const d200nv        = d200raw != null ? parseFloat(d200raw) : null;
-                            const momentumBonus = (mom20v != null && +mom20v > 3 && d200nv != null && d200nv < 0) ? 7 : 0;
-                            return sec * 10 + symGs.length + urgentBonus + rsiBonus + nearBonus + scenarioBonus + recoveryBonus + momentumBonus;
-                          };
-                          const pScores = confluenceSyms.map(pScore);
-                          // Only scale relative to green/red chips — yellow and teal are excluded from effect
-                          const scaledIdxs = confluenceSyms.map((sym, i) => {
-                            const gs = actionAlerts.filter(g => g.items.some(item => item.symbol === sym));
-                            const b = gs.some(g => BUY_IDS.has(g.id));
-                            const s = gs.some(g => SELL_IDS.has(g.id));
-                            return (b !== s) ? i : -1;
-                          }).filter(i => i >= 0);
-                          const scaledScores = scaledIdxs.map(i => pScores[i]);
-                          const maxP = scaledScores.length ? Math.max(...scaledScores) : 1;
-                          const minP = scaledScores.length ? Math.min(...scaledScores) : 0;
-                          return confluenceSyms.map((sym, idx) => {
+                          const maxC = Math.max(...confluenceSyms.map(s => confluence.evidence.get(s)?.conviction ?? 0), 0.001);
+                          return confluenceSyms.map(sym => {
                             const isSelected = sel === sym;
-                            const symGroups = actionAlerts.filter(g => g.items.some(i => i.symbol === sym));
-                            const hasBuy  = symGroups.some(g => BUY_IDS.has(g.id));
-                            const hasSell = symGroups.some(g => SELL_IDS.has(g.id));
-                            const t = maxP > minP ? (pScores[idx] - minP) / (maxP - minP) : 1;
+                            const ev  = confluence.evidence.get(sym);
+                            const dir = ev?.direction ?? 'mixed';
+                            // Prominence = conviction relative to the strongest read
+                            const t = (ev?.conviction ?? 0) / maxC;
                             const isHigh = !isSelected && t > 0.7;
-                            const isBuyOnly  = hasBuy && !hasSell;
-                            const isSellOnly = hasSell && !hasBuy;
-                            // Brightness/prominence only for pure green or pure red
-                            const tickerColor = isSelected      ? '#a855f7'
-                              : (hasBuy && hasSell)             ? '#f59e0b'
-                              : isBuyOnly                       ? (isHigh ? '#86efac' : '#4ade80')
-                              : isSellOnly                      ? (isHigh ? '#fca5a5' : '#f87171')
-                              : '#00d4aa';
-                            const chipOpacity = isSelected || (!isBuyOnly && !isSellOnly)
-                              ? 1
-                              : 0.15 + t * 0.85;
-                            const textShadow = (isBuyOnly || isSellOnly) && !isSelected && t > 0.82
-                              ? `0 0 7px ${tickerColor}` : 'none';
+                            const tickerColor = isSelected  ? '#a855f7'
+                              : dir === 'buy'               ? (isHigh ? '#86efac' : '#4ade80')
+                              : dir === 'sell'              ? (isHigh ? '#fca5a5' : '#f87171')
+                              : '#f59e0b'; // contradictory read
+                            const chipOpacity = isSelected ? 1 : 0.35 + t * 0.65;
+                            const textShadow  = !isSelected && t > 0.82 ? `0 0 7px ${tickerColor}` : 'none';
+
+                            // A sell driven only by position size is a TRIM (a
+                            // concentration call), not an exit — those read very
+                            // differently on a position held at a loss.
+                            const verb = dir === 'buy'   ? 'BUY'
+                                       : dir === 'mixed' ? 'MIXED'
+                                       : ev!.winning.includes('exit') ? 'SELL' : 'TRIM';
+                            const marker = verb === 'TRIM' ? '⌄' : verb === 'SELL' ? '✕' : '';
+
+                            // Context that never moves the ranking: P&L and fundamentals
+                            const pnl  = confluence.pnlPct.get(sym);
+                            const pStr = pnl != null ? ` · P&L ${pnl >= 0 ? '+' : ''}${(pnl * 100).toFixed(0)}%` : '';
+                            const q    = (qualityScoresData as any)?.results?.[sym]?.score;
+                            const qStr = q?.total ? ` · quality ${q.passed}/${q.total}` : '';
+                            // The card details behind the winning direction, e.g. "6.7↑3%"
+                            // Deduped: several cards quote the same figure (e.g. 200MA)
+                            const why  = Array.from(new Set(
+                              confluence.groupsFor(sym)
+                                .filter(g => FAMILY_OF[g.id]?.dir === dir)
+                                .flatMap(g => (g.items.find(i => i.symbol === sym)?.detail ?? '').split(' · '))
+                                .filter(Boolean)
+                            )).slice(0, 3).join(' · ');
+                            const names = (fs?: EvidenceFamily[]) => (fs ?? []).map(f => FAMILY_LABEL[f]).join(', ') || 'none';
+                            // Only worth saying when the record actually touched a vote
+                            const dipStr = ev?.dip && (ev.dipFamilies.length || ev.vetoed.length)
+                              ? ` · ${DIP_VERDICT_LABEL[ev.dip.verdict]} (×${ev.dip.multiplier}): ${ev.dip.note}`
+                                + (ev.vetoed.length ? ` — ${names(ev.vetoed)} vetoed` : '')
+                              : '';
+                            const title = (dir === 'mixed'
+                              ? `MIXED — buy: ${names(ev?.buyFamilies)} vs sell: ${names(ev?.sellFamilies)}${pStr}${qStr}`
+                              : `${verb} — ${names(ev?.winning)}`
+                                + (why ? ` · ${why}` : '')
+                                + (ev!.agreement < 1 ? ` · opposed by: ${names(dir === 'buy' ? ev?.sellFamilies : ev?.buyFamilies)}` : '')
+                                + pStr + qStr) + dipStr;
+
                             return (
                               <span
                                 key={sym}
+                                title={title}
                                 onClick={() => setConfluenceSel(isSelected ? null : sym)}
                                 style={{
                                   fontFamily: mono, fontSize: '10px', fontWeight: 700, padding: '2px 8px',
@@ -1513,12 +2153,139 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                                   transition: 'all 0.15s',
                                 }}
                               >
-                                {sym}
+                                {sym}{marker && <span style={{ opacity: 0.75, marginLeft: 2 }}>{marker}</span>}
                               </span>
                             );
                           });
                         })()}
                       </div>
+
+                      {/* ── SUMMARY ── what the cards add up to for the selected ticker */}
+                      {sel && (() => {
+                        const ev   = confluence.evidence.get(sel);
+                        const q    = (qualityScoresData as any)?.results?.[sel]?.score;
+                        const pnl  = confluence.pnlPct.get(sel);
+                        const nm   = (fs?: EvidenceFamily[]) => (fs ?? []).map(f => FAMILY_LABEL[f]).join(' + ') || 'nothing';
+                        const isReview = actionAlerts.some(g => g.id === 'fund-review' && g.items.some(i => i.symbol === sel));
+
+                        let headline: string; let color: string;
+                        if (!ev) {
+                          headline = 'No directional signal — only context cards.'; color = '#94a3b8';
+                        } else if (ev.direction === 'mixed') {
+                          const s = (fs: EvidenceFamily[]) => fs.length === 1 ? 'says' : 'say';
+                          headline = `No clean read — ${nm(ev.buyFamilies)} ${s(ev.buyFamilies)} buy while ${nm(ev.sellFamilies)} ${s(ev.sellFamilies)} sell.`;
+                          color = '#f59e0b';
+                        } else {
+                          const verb = ev.direction === 'buy'          ? 'Leans buy'
+                                     : ev.winning.includes('exit')     ? 'Exit conditions met'
+                                     :                                   'Over your target weight';
+                          const opp = ev.direction === 'buy' ? ev.sellFamilies : ev.buyFamilies;
+                          headline = `${verb} — ${nm(ev.winning)} ${ev.winning.length === 1 ? 'agrees' : 'agree'}`
+                            + (opp.length ? `, but ${nm(opp)} ${opp.length === 1 ? 'disagrees' : 'disagree'}.` : ' with nothing opposing.');
+                          color = ev.direction === 'buy' ? '#4ade80' : '#f87171';
+                        }
+                        // Position size uses the same denominator as the
+                        // Overweight/Underweight cards (equity sleeve, crypto
+                        // excluded) so the % here matches the one in the card.
+                        const allH    = (latestPortfolio?.holdings as any[] ?? []);
+                        const selH    = allH.find((h: any) => h.symbol === sel);
+                        const totalCV = allH.reduce((s: number, h: any) => s + (h.currentValue || 0), 0);
+                        const sleeveCV = allH
+                          .filter((h: any) => (h.quantity || 0) > 1e-6 && h.type !== 'c')
+                          .reduce((s: number, h: any) => s + (h.currentValue || 0), 0);
+                        const isCrypto  = selH?.type === 'c';
+                        const denom     = isCrypto ? totalCV : (sleeveCV > 0 ? sleeveCV : totalCV);
+                        const cv        = selH?.currentValue ?? null;
+                        const weight    = denom > 0 && cv != null ? cv / denom : null;
+                        // Realized alongside the unrealized % — what you've already
+                        // banked on the name, which the open-position % can't show
+                        const realized  = selH?.realizedPnL ?? 0;
+
+                        return (
+                          <div style={{ marginTop: 4, padding: '6px 5px', background: 'rgba(148,163,184,0.05)', border: '1px solid #1e2535', borderRadius: 4 }}>
+                            <div style={{ fontFamily: mono, fontSize: '10px', color, lineHeight: 1.5, padding: '0 4px' }}>{headline}</div>
+                            {/* The symbol's own record after past dips — why the dip
+                                cards counted for more, less, or nothing */}
+                            {ev?.dip && (ev.dipFamilies.length > 0 || ev.vetoed.length > 0) && (() => {
+                              const dcol = ev.dip.verdict === 'proven' ? '#4ade80'
+                                         : ev.dip.verdict === 'failed' ? '#f87171' : '#f59e0b';
+                              const effect = ev.vetoed.length
+                                ? `${nm(ev.vetoed)} vetoed`
+                                : `${nm(ev.dipFamilies)} ×${ev.dip.multiplier}`;
+                              return (
+                                <div style={{ fontFamily: mono, fontSize: '9px', color: '#94a3b8', lineHeight: 1.5, marginTop: 3, padding: '0 4px' }}
+                                     title="From this symbol's price history (last 3y): what happened 60 days after past dips under its 200 EMA. Same evidence the Action Board's ADD triggers use.">
+                                  <span style={{ color: dcol, fontWeight: 700 }}>{DIP_VERDICT_LABEL[ev.dip.verdict]}</span>
+                                  {' — '}{ev.dip.note} · <span style={{ color: dcol }}>{effect}</span>
+                                </div>
+                              );
+                            })()}
+                            {/* Single line — labelled so each entry is readable.
+                                Dollar figures live in the per-token tooltips. */}
+                            <div style={{ fontFamily: mono, fontSize: '9px', color: '#64748b', marginTop: 4, display: 'flex', flexWrap: 'nowrap' as const, gap: '7px', whiteSpace: 'nowrap' as const, overflow: 'hidden', padding: '0 4px' }}>
+                              {pnl != null && (
+                                <span title={`Unrealized P&L on the open position: ${(pnl * 100).toFixed(1)}%${selH?.unrealizedPnL != null ? ` (${fmtCAD(selH.unrealizedPnL)})` : ''}`}>
+                                  P/L <span style={{ color: pnl >= 0 ? '#4ade80' : '#f87171', fontWeight: 700 }}>{pnl >= 0 ? '+' : ''}{(pnl * 100).toFixed(0)}%</span>
+                                </span>
+                              )}
+                              {Math.abs(realized) >= 1 && (
+                                <span title={`Already realized (booked) on this name: ${fmtCAD(realized)}`}>
+                                  Rlz <span style={{ color: realized >= 0 ? '#4ade80' : '#f87171', fontWeight: 700 }}>{realized >= 0 ? '+' : ''}{fmtShort(realized)}</span>
+                                </span>
+                              )}
+                              {weight != null && (
+                                <span title={`Position size: ${(weight * 100).toFixed(1)}% of your ${isCrypto ? 'total portfolio' : 'equity sleeve'}${cv != null ? ` — ${fmtCAD(cv)}` : ''}`}>
+                                  Wt <span style={{ color: '#e2e8f0', fontWeight: 700 }}>{(weight * 100).toFixed(1)}%</span>
+                                </span>
+                              )}
+                              {q?.total != null && (
+                                <span title={`Fundamentals checklist: ${q.passed} of ${q.total} applicable checks passed`}>
+                                  Q <span style={{ color: '#e2e8f0', fontWeight: 700 }}>{q.passed}/{q.total}</span>
+                                </span>
+                              )}
+                              {isReview && (
+                                <span title="Weak fundamentals and materially underwater — flagged for a deliberate look"
+                                      style={{ color: '#f59e0b', fontWeight: 700 }}>⚑</span>
+                              )}
+                            </div>
+
+                            {/* Weight gauge — where the position sits against its
+                                target band. Explains why a clean signal can still
+                                rank low: at target there is no room to add. */}
+                            {(() => {
+                              if (weight == null || isCrypto) return null;
+                              const fw = resolveFramework(sel, loadFrameworkOverrides());
+                              if (!fw) return null;
+                              const band = weightBand(fw);
+                              const pct  = weight * 100;
+                              // Scale so the band and any overshoot are both visible
+                              const scale = Math.max(band.hi * 1.6, pct * 1.15, 1);
+                              const x = (v: number) => `${Math.min(100, (v / scale) * 100)}%`;
+                              const state = pct < band.lo ? 'under' : pct > band.hi ? 'over' : 'in';
+                              const col = state === 'in' ? '#4ade80' : state === 'over' ? '#f87171' : '#4f8fff';
+                              const note = state === 'in'   ? 'at target — no room to add'
+                                         : state === 'over' ? `${(pct - band.hi).toFixed(1)}% over cap`
+                                         :                    `${(band.lo - pct).toFixed(1)}% room to add`;
+                              return (
+                                <div style={{ marginTop: 6, padding: '0 4px' }} title={`${pct.toFixed(1)}% of equity sleeve · target ${band.label} · ${note}`}>
+                                  <div style={{ position: 'relative', height: 5, background: '#161c28', borderRadius: 3, overflow: 'hidden' }}>
+                                    {/* acceptable band */}
+                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: x(band.lo), width: `calc(${x(band.hi)} - ${x(band.lo)})`, background: 'rgba(148,163,184,0.22)' }} />
+                                    {/* current weight */}
+                                    <div style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: x(pct), background: col, opacity: 0.85 }} />
+                                    {/* cap marker */}
+                                    <div style={{ position: 'absolute', top: -1, bottom: -1, left: x(band.hi), width: 1, background: '#94a3b8' }} />
+                                  </div>
+                                  <div style={{ fontFamily: mono, fontSize: '9px', color: '#4a5568', marginTop: 2, display: 'flex', justifyContent: 'space-between' }}>
+                                    <span style={{ color: col }}>{note}</span>
+                                    <span>tgt {band.label}</span>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        );
+                      })()}
 
                       {/* ── SPARKLINE ── */}
                       {confluenceSel && confluenceSparkData && (() => {
@@ -1526,14 +2293,13 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                         const n = prices.length;
 
                         const selHolding = (latestPortfolio?.holdings as any[])?.find((h: any) => h.symbol === confluenceSel);
-                        // averagePrice is in CAD; convert to chart currency via implied rate
-                        // (historical prices are in native currency — USD for US stocks, CAD for .TO etc.)
-                        const cadPerShare = (selHolding?.currentValue ?? 0) > 0 && (selHolding?.quantity ?? 0) > 0
-                          ? selHolding.currentValue / selHolding.quantity : null;
-                        const lastHistPrice = prices[prices.length - 1];
-                        const impliedRate = cadPerShare != null && lastHistPrice > 0 ? cadPerShare / lastHistPrice : 1;
+                        // Both sides are CAD now, so average cost plots directly.
+                        // This used to back out an implied FX rate from the holding's
+                        // own value to push a CAD cost into a USD chart — which
+                        // silently fell back to 1:1 whenever the holding was missing
+                        // or closed, drawing the cost line 40% out of place.
                         const avgPrice: number | null = selHolding?.averagePrice != null && selHolding.averagePrice > 0
-                          ? selHolding.averagePrice / impliedRate : null;
+                          ? selHolding.averagePrice : null;
 
                         // Expand y-range to include all visible MA values and avg cost
                         const maVals = [...ma200, ...ma50].filter((v): v is number => v != null);
@@ -1693,6 +2459,26 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                   {/* ── OBSERVATIONS ── */}
                   {(() => { const gs = filterBySel(observationGroups); return gs.length > 0 && (<>{sectionSep('Observations')}{gs.map(renderGroup)}</>); })()}
 
+                  {/* ── FUNDAMENTALS ── */}
+                  {(() => { const gs = filterBySel(fundamentalGroups); return gs.length > 0 && (<>{sectionSep('Fundamentals')}{gs.map(renderGroup)}</>); })()}
+
+                  {/* ── COVERAGE ── surfaces the otherwise-invisible scan caps */}
+                  {!sel && (() => {
+                    const totalActive   = activeSymbols.length;
+                    const scanned       = holdingsForRecs.length;                 // capped at 40 by value
+                    const asked         = analystActiveSymbols.length;
+                    const covered       = Object.keys(analystTargetsData?.targets ?? {}).length;
+                    const signalsCapped = scanned < totalActive;
+                    const targetsCapped = !!analystTargetsData && covered < asked;
+                    if (!signalsCapped && !targetsCapped) return null;
+                    return (
+                      <div style={{ fontFamily: mono, fontSize: '9px', color: '#2a3445', lineHeight: 1.5, marginTop: '8px', paddingTop: '6px', borderTop: '1px solid #161c28' }}>
+                        {signalsCapped && <div>signals: top {scanned} of {totalActive} holdings by value</div>}
+                        {targetsCapped && <div>analyst targets: {covered} of {asked} stocks covered — others use ≈ cost basis</div>}
+                      </div>
+                    );
+                  })()}
+
                 </div>
               );
             })()}
@@ -1800,7 +2586,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
                 else if (ev.hour === 'amc') subLine += ' · after-cls';
               } else {
                 subLine = ev.amount != null
-                  ? `$${Number(ev.amount).toFixed(2)}/share · ex-date ${monthAbbr} ${dayNum}`
+                  ? `$${Number(ev.amount).toFixed(2)}/sh yr · ex-date ${monthAbbr} ${dayNum}`
                   : `ex-dividend date`;
               }
               return (

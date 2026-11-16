@@ -625,7 +625,8 @@ const PortfolioSummary: React.FC = () => {
           dailyChangePercent: dailyChange !== undefined ? dailyChange : null,
           monthlyChangePercent: monthlyChange !== undefined ? monthlyChange : null,
           quarterlyChangePercent: quarterlyChange !== undefined ? quarterlyChange : null,
-          analystTargetMean: analystData?.targets?.[symbol]?.targetMean ?? null,
+          // CAD, to compare against currentPrice (which is CAD)
+          analystTargetMean: analystData?.targets?.[symbol]?.targetMeanCAD ?? null,
           analystCount: analystData?.targets?.[symbol]?.analystCount ?? null,
           insiderSentiment: analystData?.insiders?.[symbol]?.sentiment ?? null,
           insiderHasData: analystData?.insiders?.[symbol]?.hasData ?? null,

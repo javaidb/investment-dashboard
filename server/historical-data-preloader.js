@@ -1,6 +1,7 @@
 const axios = require('axios');
 const portfolioAssetDiscovery = require('./portfolio-asset-discovery');
 const historicalDataCache = require('./historical-cache');
+const { isCanadianFundCode, fetchCanadianFundHistory } = require('./services/recurring-investments');
 
 class HistoricalDataPreloader {
   constructor() {
@@ -21,11 +22,26 @@ class HistoricalDataPreloader {
     const startTime = Date.now();
 
     try {
-      console.log('🚀 Starting historical cache pre-population...');
-      
+      const phase = options.label ? ` (${options.label})` : '';
+      console.log(`🚀 Starting historical cache pre-population${phase}...`);
+
       // Discover all unique symbols from portfolios and CSV files
-      const symbolsNeedingData = portfolioAssetDiscovery.getSymbolsNeedingHistoricalData(historicalDataCache);
-      
+      let symbolsNeedingData = portfolioAssetDiscovery.getSymbolsNeedingHistoricalData(historicalDataCache);
+
+      // `only`/`exclude` let startup run this in two passes — portfolio assets
+      // first so the dashboard is usable, then everything else in the background.
+      if (Array.isArray(options.only)) {
+        const keep = new Set(options.only.map(s => String(s).toUpperCase()));
+        symbolsNeedingData = symbolsNeedingData.filter(s => keep.has(String(s.symbol).toUpperCase()));
+      }
+      if (Array.isArray(options.exclude)) {
+        const drop = new Set(options.exclude.map(s => String(s).toUpperCase()));
+        symbolsNeedingData = symbolsNeedingData.filter(s => !drop.has(String(s.symbol).toUpperCase()));
+      }
+      if (options.only || options.exclude) {
+        console.log(`🎯 Filtered to ${symbolsNeedingData.length} symbol(s) for this pass${phase}`);
+      }
+
       if (symbolsNeedingData.length === 0) {
         console.log('✅ All historical data is up to date!');
         return { 
@@ -170,9 +186,37 @@ class HistoricalDataPreloader {
         };
       }
 
+      /*
+       * Canadian Fundserv codes (BNS397, BNS381, …) are mutual funds, not listed
+       * securities — Yahoo has no chart for them and returns 404. Their NAVs come
+       * from the Globe and Mail Barchart proxy, the same source the recurring
+       * investments page already uses. A fund prices once a day, so there is no
+       * intraday OHLC: open/high/low mirror the close and volume is zero, which
+       * is the shape already sitting in the cache from earlier Barchart fetches.
+       */
+      if (isCanadianFundCode(symbol)) {
+        const lookbackDays = lastDate ? Math.max((daysMissing || 1) + 10, 30) : 3650;
+        const startDate = new Date(Date.now() - lookbackDays * 864e5);
+        const rows = await fetchCanadianFundHistory(symbol, startDate);
+
+        if (!rows || rows.length === 0) {
+          throw new Error('No data from Barchart');
+        }
+
+        const fundData = rows.map(r => ({
+          date: r.date,
+          open: r.close, high: r.close, low: r.close, close: r.close,
+          volume: 0,
+        })).filter(item => item.close > 0);
+
+        return this.applyHistoricalUpdate(symbol, fundData, null, {
+          lastDate, needsUpdate, missingDays, daysMissing,
+        });
+      }
+
       // Convert symbol to Yahoo Finance format (adds -USD for crypto)
       const yahooSymbol = this.convertToYahooSymbol(symbol);
-      
+
       // Fetch historical data from Yahoo Finance
       const response = await axios.get(`https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}`, {
         params: {
@@ -187,11 +231,11 @@ class HistoricalDataPreloader {
         const timestamps = result.timestamp;
         const quotes = result.indicators.quote[0];
         const metadata = result.meta; // Extract metadata from Yahoo Finance response
-        
+
         if (!timestamps || !quotes) {
           throw new Error('Invalid data structure from Yahoo Finance');
         }
-        
+
         const historicalData = timestamps.map((timestamp, index) => ({
           date: this.convertToEDT(timestamp),
           open: quotes.open[index] || 0,
@@ -205,46 +249,9 @@ class HistoricalDataPreloader {
           throw new Error('No valid historical data points returned');
         }
 
-        // Update cache - use incremental update if we already have some data
-        if (lastDate && needsUpdate && missingDays && missingDays.length > 0) {
-          // Filter to only new data points for missing trading days
-          const lastCacheDate = new Date(lastDate);
-          const newDataPoints = historicalData.filter(point => {
-            const pointDate = new Date(point.date);
-            return pointDate > lastCacheDate;
-          });
-          
-          if (newDataPoints.length > 0) {
-            historicalDataCache.updateIncremental(symbol, newDataPoints);
-            console.log(`📈 Added ${newDataPoints.length} new data points for ${symbol} (${daysMissing} days were missing)`);
-            return {
-              success: true,
-              dataPoints: newDataPoints.length,
-              updateType: 'incremental',
-              daysFilled: daysMissing
-            };
-          } else {
-            return {
-              success: true,
-              dataPoints: 0,
-              updateType: 'no_new_data'
-            };
-          }
-        } else if (!lastDate) {
-          // Full cache update for symbols with no existing data
-          historicalDataCache.set(symbol, historicalData, metadata);
-          return {
-            success: true,
-            dataPoints: historicalData.length,
-            updateType: 'full'
-          };
-        } else {
-          return {
-            success: true,
-            dataPoints: 0,
-            updateType: 'up_to_date'
-          };
-        }
+        return this.applyHistoricalUpdate(symbol, historicalData, metadata, {
+          lastDate, needsUpdate, missingDays, daysMissing,
+        });
       } else {
         throw new Error('No chart data returned from Yahoo Finance');
       }
@@ -261,6 +268,57 @@ class HistoricalDataPreloader {
         success: false,
         error: error.message || 'Unknown error',
         retryCount
+      };
+    }
+  }
+
+  /**
+   * Write fetched bars to the cache, appending where we already have history.
+   *
+   * Shared by the Yahoo and Barchart paths so a fund's NAVs land in the cache
+   * by exactly the same rules as a stock's closes — the only difference between
+   * the two sources is where the bars came from, not how they are stored.
+   */
+  applyHistoricalUpdate(symbol, historicalData, metadata, symbolInfo) {
+    const { lastDate, needsUpdate, missingDays, daysMissing } = symbolInfo;
+
+    // Update cache - use incremental update if we already have some data
+    if (lastDate && needsUpdate && missingDays && missingDays.length > 0) {
+      // New days plus the last cached day itself: if that bar was an intraday
+      // partial, the fetched close replaces it (updateIncremental merges by day).
+      // Compared as day strings — new Date('YYYY-MM-DD') is UTC midnight.
+      const lastCacheDay = String(lastDate).slice(0, 10);
+      const newDataPoints = historicalData.filter(point => String(point.date).slice(0, 10) >= lastCacheDay);
+
+      if (newDataPoints.length > 0) {
+        historicalDataCache.updateIncremental(symbol, newDataPoints);
+        console.log(`📈 Added ${newDataPoints.length} new data points for ${symbol} (${daysMissing} days were missing)`);
+        return {
+          success: true,
+          dataPoints: newDataPoints.length,
+          updateType: 'incremental',
+          daysFilled: daysMissing
+        };
+      } else {
+        return {
+          success: true,
+          dataPoints: 0,
+          updateType: 'no_new_data'
+        };
+      }
+    } else if (!lastDate) {
+      // Full cache update for symbols with no existing data
+      historicalDataCache.set(symbol, historicalData, metadata);
+      return {
+        success: true,
+        dataPoints: historicalData.length,
+        updateType: 'full'
+      };
+    } else {
+      return {
+        success: true,
+        dataPoints: 0,
+        updateType: 'up_to_date'
       };
     }
   }

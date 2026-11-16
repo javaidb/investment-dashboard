@@ -61,8 +61,6 @@ const HoldingsChart: React.FC<HoldingsChartProps> = ({ holdings, trades }) => {
   const [selectionBox, setSelectionBox] = useState<{x: number, y: number, width: number, height: number} | null>(null);
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
-  const [show200WeekMA, setShow200WeekMA] = useState<boolean>(false);
-  const [show50WeekMA, setShow50WeekMA] = useState<boolean>(false);
   const lastMouseMove = useRef<number>(0);
   const chartContainerRef = useRef<HTMLDivElement>(null);
 
@@ -265,51 +263,45 @@ const HoldingsChart: React.FC<HoldingsChartProps> = ({ holdings, trades }) => {
     };
   }).filter(trade => trade.chartDate);
 
-  // Calculate 200-week moving average on FULL dataset (before filtering)
-  // Using ~1000 trading days as 200 weeks has ~260 trading days per year, so 200 weeks ≈ ~770 trading days
-  // For periods < 200 weeks, use all available data up to that point
-  const calculate200WeekMA = (data: StockData[]) => {
-    const targetPeriod = 1000; // 200 weeks * 5 trading days per week
+  /**
+   * The 50- and 200-day EMAs, matching the Targets tab exactly.
+   *
+   * Same period, same seeding and same recurrence as the server's `emaSeries`
+   * in routes/pnl.js, so a line here and the line on the position chart are the
+   * same line — a trim that fires on "above both EMAs" has to agree with what
+   * you are looking at, whichever tab you happen to be on.
+   *
+   * This replaced a 50/200-*week* simple average, which was a different
+   * indicator wearing a similar name: 250- and 1000-day windows, unweighted,
+   * and back-filled with a shorter window before enough history existed — so
+   * its first bars averaged three days and were drawn as if they meant the same
+   * thing as the rest of the line. Null until the period is genuinely covered
+   * is the honest version, and `connectNulls` is off so the gap shows.
+   */
+  const withEMAs = (data: StockData[]) => {
     if (!data || data.length === 0) return [];
 
-    return data.map((item, index) => {
-      // Use the minimum of target period or all available data up to current point
-      const actualPeriod = Math.min(targetPeriod, index + 1);
+    const ema = (period: number) => {
+      const out: (number | null)[] = new Array(data.length).fill(null);
+      if (data.length < period) return out;
+      const k = 2 / (period + 1);
+      let prev = data.slice(0, period).reduce((s, d) => s + d.close, 0) / period;
+      out[period - 1] = prev;
+      for (let i = period; i < data.length; i++) {
+        prev = data[i].close * k + prev * (1 - k);
+        out[i] = prev;
+      }
+      return out;
+    };
 
-      const slice = data.slice(Math.max(0, index - actualPeriod + 1), index + 1);
-      const sum = slice.reduce((acc, curr) => acc + curr.close, 0);
-      const ma = sum / slice.length;
-
-      return { ...item, ma200Week: ma };
-    });
+    const e50 = ema(50);
+    const e200 = ema(200);
+    return data.map((item, i) => ({ ...item, ema50: e50[i], ema200: e200[i] }));
   };
 
-  // Calculate 50-week moving average on FULL dataset (before filtering)
-  // Using ~250 trading days as 50 weeks ≈ ~250 trading days
-  const calculate50WeekMA = (data: StockData[]) => {
-    const targetPeriod = 250; // 50 weeks * 5 trading days per week
-    if (!data || data.length === 0) return [];
-
-    return data.map((item, index) => {
-      // Use the minimum of target period or all available data up to current point
-      const actualPeriod = Math.min(targetPeriod, index + 1);
-
-      const slice = data.slice(Math.max(0, index - actualPeriod + 1), index + 1);
-      const sum = slice.reduce((acc, curr) => acc + curr.close, 0);
-      const ma = sum / slice.length;
-
-      return { ...item, ma50Week: ma };
-    });
-  };
-
-  // Calculate MAs on full dataset first
-  let dataWithMA = historicalData || [];
-  if (show200WeekMA) {
-    dataWithMA = calculate200WeekMA(dataWithMA);
-  }
-  if (show50WeekMA) {
-    dataWithMA = calculate50WeekMA(dataWithMA);
-  }
+  // Always computed on the full dataset, before any range filtering — an EMA
+  // windowed to the visible range would change shape as you zoom.
+  const dataWithMA = withEMAs(historicalData || []);
 
   // Filter data based on date range or zoom selection (AFTER MA calculation)
   const getFilteredData = (data: StockData[]) => {
@@ -534,27 +526,17 @@ const HoldingsChart: React.FC<HoldingsChartProps> = ({ holdings, trades }) => {
             </button>
           )}
 
-          {/* 50-Week MA Toggle */}
-          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', marginLeft: 'auto' }}>
-            <input
-              type="checkbox"
-              checked={show50WeekMA}
-              onChange={(e) => setShow50WeekMA(e.target.checked)}
-              style={{ width: '13px', height: '13px', cursor: 'pointer', accentColor: '#F59E0B' }}
-            />
-            <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 600, fontFamily: "'IBM Plex Mono', monospace" }}>50W MA</span>
-          </label>
-
-          {/* 200-Week MA Toggle */}
-          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={show200WeekMA}
-              onChange={(e) => setShow200WeekMA(e.target.checked)}
-              style={{ width: '13px', height: '13px', cursor: 'pointer', accentColor: '#9333EA' }}
-            />
-            <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 600, fontFamily: "'IBM Plex Mono', monospace" }}>200W MA</span>
-          </label>
+          {/* The EMAs are always drawn, so this is a key rather than a control */}
+          <span style={{ display: 'flex', alignItems: 'center', gap: '12px', marginLeft: 'auto' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', color: '#64748b', fontWeight: 600, fontFamily: "'IBM Plex Mono', monospace" }}>
+              <svg width="18" height="8" aria-hidden><line x1="0" y1="4" x2="18" y2="4" stroke="#f59e0b" strokeWidth="2" /></svg>
+              EMA 50
+            </span>
+            <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', color: '#64748b', fontWeight: 600, fontFamily: "'IBM Plex Mono', monospace" }}>
+              <svg width="18" height="8" aria-hidden><line x1="0" y1="4" x2="18" y2="4" stroke="#4f8fff" strokeWidth="2" strokeDasharray="5 3" /></svg>
+              EMA 200
+            </span>
+          </span>
         </div>
       </div>
 
@@ -625,29 +607,30 @@ const HoldingsChart: React.FC<HoldingsChartProps> = ({ holdings, trades }) => {
                 fill="url(#colorPrice)"
               />
 
-              {/* 50-Week Moving Average Line */}
-              {show50WeekMA && (
-                <Line
-                  type="monotone"
-                  dataKey="ma50Week"
-                  stroke="#F59E0B"
-                  strokeWidth={2}
-                  dot={false}
-                  connectNulls
-                />
-              )}
-
-              {/* 200-Week Moving Average Line */}
-              {show200WeekMA && (
-                <Line
-                  type="monotone"
-                  dataKey="ma200Week"
-                  stroke="#9333EA"
-                  strokeWidth={2}
-                  dot={false}
-                  connectNulls
-                />
-              )}
+              {/* Same two lines, same colours and dash as the Targets tab, so
+                  the trend reads identically wherever you meet it. Always on:
+                  price without its trend is half the picture. */}
+              <Line
+                type="monotone"
+                dataKey="ema50"
+                stroke="#f59e0b"
+                strokeWidth={1.6}
+                dot={false}
+                connectNulls={false}
+                isAnimationActive={false}
+                name="EMA 50"
+              />
+              <Line
+                type="monotone"
+                dataKey="ema200"
+                stroke="#4f8fff"
+                strokeWidth={1.6}
+                strokeDasharray="6 3"
+                dot={false}
+                connectNulls={false}
+                isAnimationActive={false}
+                name="EMA 200"
+              />
 
               {/* Transaction Lines */}
               {transactionLines.map((trade, index) => (

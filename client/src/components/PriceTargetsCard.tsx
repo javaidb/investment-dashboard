@@ -2,6 +2,9 @@ import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react'
 import { useQuery } from 'react-query';
 import axios from 'axios';
 import { useCache } from '../contexts/CacheContext';
+import { persistSetting, notifyFrameworkChanged } from '../utils/userSettings';
+import { loadFrameworkOverrides, writeFrameworkOverride } from '../utils/framework';
+import { isFrameworkExcluded } from '../data/portfolio-framework';
 
 const mono = "'IBM Plex Mono', 'Courier New', monospace";
 const C = {
@@ -19,13 +22,9 @@ function loadTargets(): Record<string, number> {
   catch { return {}; }
 }
 function persistTargets(t: Record<string, number>) {
-  localStorage.setItem(TARGETS_KEY, JSON.stringify(t));
-}
-
-const FRAMEWORK_KEY = 'portfolio-framework-overrides';
-function loadFrameworkOverrides(): Record<string, any> {
-  try { return JSON.parse(localStorage.getItem(FRAMEWORK_KEY) ?? '{}'); }
-  catch { return {}; }
+  persistSetting(TARGETS_KEY, t);
+  // The action board trims at these targets, so it has to hear about a change
+  notifyFrameworkChanged();
 }
 
 // ── primitives ────────────────────────────────────────────────────────────────
@@ -74,7 +73,6 @@ const MULT_COLOR: Record<TargetSource, string> = {
   fallback: C.warn,
 };
 
-const FALLBACK_RATE = 1.38;
 function clamp(v: number, lo: number, hi: number) { return Math.max(lo, Math.min(hi, v)); }
 
 // ── editable target cell (self-contained edit state) ─────────────────────────
@@ -190,9 +188,9 @@ const PriceTargetsCard: React.FC = () => {
         );
         if (avgCost > 0) {
           const pnlPct = parseFloat(((val - avgCost) / avgCost * 100).toFixed(1));
-          const updatedOv = { ...symOv, exitCondition: { ...(symOv.exitCondition ?? {}), type: 'pnl', pnlPct, breakeven: false } };
-          localStorage.setItem(FRAMEWORK_KEY, JSON.stringify({ ...frameworkOvs, [sym]: updatedOv }));
-          window.dispatchEvent(new CustomEvent('investment-dashboard:targets-wrote-framework'));
+          writeFrameworkOverride(sym, {
+            exitCondition: { ...(symOv.exitCondition ?? {}), type: 'pnl', pnlPct, breakeven: false },
+          });
         }
       }
 
@@ -209,10 +207,7 @@ const PriceTargetsCard: React.FC = () => {
       const frameworkOvs = loadFrameworkOverrides();
       const symOv = frameworkOvs[sym];
       if (symOv?.verdict === 'sell' && symOv?.exitCondition?.type === 'pnl') {
-        const restOv = { ...symOv };
-        delete restOv.exitCondition;
-        localStorage.setItem(FRAMEWORK_KEY, JSON.stringify({ ...frameworkOvs, [sym]: restOv }));
-        window.dispatchEvent(new CustomEvent('investment-dashboard:targets-wrote-framework'));
+        writeFrameworkOverride(sym, { exitCondition: null });
       }
 
       return rest;
@@ -221,16 +216,19 @@ const PriceTargetsCard: React.FC = () => {
 
   const activeHoldings = useMemo(() => {
     const h = (latestPortfolio?.holdings as any[]) ?? [];
-    return h.filter(x => (x.quantity ?? 0) > 1e-6).sort((a, b) => (b.currentValue ?? 0) - (a.currentValue ?? 0));
+    return h
+      // Crypto coins are temporarily out of scope for targets — see
+      // FRAMEWORK_EXCLUDED_SYMBOLS in data/portfolio-framework.
+      .filter(x => (x.quantity ?? 0) > 1e-6 && !isFrameworkExcluded(x.symbol, x.type))
+      .sort((a, b) => (b.currentValue ?? 0) - (a.currentValue ?? 0));
   }, [latestPortfolio]);
 
   const allSymbols = useMemo(() => activeHoldings.map(h => h.symbol), [activeHoldings]);
 
-  const finnhubSymbols = useMemo(() =>
-    activeHoldings
-      .filter(h => h.type === 's' && !h.symbol.match(/\.(TO|V|CN)$/i))
-      .slice(0, 15)
-      .map(h => h.symbol),
+  // Every held stock, TSX included — Yahoo covers both, so the old
+  // 15-US-symbol cap (a Finnhub rate-limit workaround) is gone.
+  const analystSymbols = useMemo(() =>
+    activeHoldings.filter(h => h.type !== 'c').map(h => h.symbol),
     [activeHoldings]
   );
 
@@ -261,9 +259,9 @@ const PriceTargetsCard: React.FC = () => {
   }, [activeHoldings]);
 
   const { data: analystData } = useQuery(
-    ['targets-analyst', finnhubSymbols.join(',')],
-    () => axios.post('/api/analyst/price-targets/batch', { symbols: finnhubSymbols }).then(r => r.data),
-    { enabled: finnhubSymbols.length > 0, staleTime: 60 * 60_000, cacheTime: 24 * 60 * 60_000, retry: 1 }
+    ['targets-analyst', analystSymbols.join(',')],
+    () => axios.post('/api/analyst/price-targets/batch', { symbols: analystSymbols }).then(r => r.data),
+    { enabled: analystSymbols.length > 0, staleTime: 60 * 60_000, cacheTime: 24 * 60 * 60_000, retry: 1 }
   );
 
   const rows = useMemo<TargetRow[]>(() => {
@@ -280,9 +278,10 @@ const PriceTargetsCard: React.FC = () => {
       if (userTargets[sym] != null) {
         targetCAD = userTargets[sym];
         source    = 'custom';
-      } else if (targets[sym]?.targetMean != null) {
+      } else if (targets[sym]?.targetMeanCAD != null) {
+        // Server converts from the listing currency at the live USD/CAD rate
         const t  = targets[sym];
-        targetCAD    = +t.targetMean * FALLBACK_RATE;
+        targetCAD    = +t.targetMeanCAD;
         analystCount = t.analystCount ?? null;
         source       = 'analyst';
       } else if (avgCost && avgCost > 0) {

@@ -1,0 +1,28 @@
+{
+  "recurringInvestments": [
+    {
+      "id": "example-fund",
+      "name": "Example Index Fund",
+      "symbol": "ABC123",
+      "type": "index_fund",
+      "institution": "Your Bank",
+      "initialAmount": 1000,
+      "initialDate": "2025-01-06",
+      "recurringAmount": 100,
+      "frequency": "weekly",
+      "dayOfWeek": "Monday",
+      "enabled": true,
+      "accounts": ["TFSA"],
+      "contributionSegments": [
+        {
+          "startDate": "2025-01-06",
+          "untilDate": "2025-06-30",
+          "amount": 50,
+          "frequency": "weekly",
+          "dayOfWeek": "Monday"
+        }
+      ],
+      "notes": "Copy this file to recurring-investments.json and replace with your own. That file is gitignored."
+    }
+  ]
+}

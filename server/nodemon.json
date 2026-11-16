@@ -1,0 +1,14 @@
+{
+  "watch": [
+    "*.js",
+    "routes/*.js",
+    ".env"
+  ],
+  "ignore": [
+    "data/cache/*.json",
+    "uploads/**",
+    "node_modules/**"
+  ],
+  "ext": "js,json",
+  "delay": "2000"
+}

@@ -61,9 +61,19 @@ const path = require('path');
 class PnLCache {
   constructor() {
     this.cacheFile = path.join(__dirname, 'data', 'cache', 'pnl-cache.json');
-    this.cache = new Map(); // Structure: symbol -> {assetInfo, dailyRecords, lastModified}
+    this.cache = new Map(); // Structure: symbol -> {assetInfo, dailyRecords, lastModified, tradesFingerprint}
+    this.saveTimer = null;
     this.ensureCacheDirectory();
     this.loadCache();
+
+    // Flush any pending debounced save on shutdown ('exit' handlers must be sync)
+    process.on('exit', () => {
+      if (this.saveTimer) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+        this.saveNow();
+      }
+    });
   }
 
   // Ensure cache directory exists
@@ -96,12 +106,29 @@ class PnLCache {
     }
   }
 
-  // Save cache to file
+  // Debounced save: a portfolio-wide P&L pass calls set() once per symbol,
+  // and this file is several MB - rewriting it synchronously per symbol
+  // meant hundreds of MB of blocking IO per pass. Writes coalesce into one.
   saveCache() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveNow();
+    }, 1000);
+    // Don't keep the process alive just to flush a cache write
+    if (typeof this.saveTimer.unref === 'function') {
+      this.saveTimer.unref();
+    }
+  }
+
+  // Immediate write (atomic via temp file + rename, compact JSON)
+  saveNow() {
     try {
       this.ensureCacheDirectory();
       const cacheData = Object.fromEntries(this.cache);
-      fs.writeFileSync(this.cacheFile, JSON.stringify(cacheData, null, 2));
+      const tmpFile = `${this.cacheFile}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(cacheData));
+      fs.renameSync(tmpFile, this.cacheFile);
     } catch (error) {
       console.error('❌ Could not save PnL cache:', error.message);
     }
@@ -123,14 +150,15 @@ class PnLCache {
     return date.toISOString().split('T')[0]; // YYYY-MM-DD format
   }
 
-  // Check if a date is a working day (Monday-Friday)
-  isWorkingDay(date) {
+  // Check if a date is a trading day. Crypto trades 24/7; stocks Mon-Fri.
+  isWorkingDay(date, assetType = 's') {
+    if (assetType === 'c') return true;
     const day = date.getDay();
     return day >= 1 && day <= 5; // Monday = 1, Friday = 5
   }
 
   // Get all trading days between two dates
-  getTradingDaysBetween(startDate, endDate) {
+  getTradingDaysBetween(startDate, endDate, assetType = 's') {
     const tradingDays = [];
     const current = new Date(startDate);
     const end = new Date(endDate);
@@ -139,7 +167,7 @@ class PnLCache {
     end.setHours(0, 0, 0, 0);
 
     while (current <= end) {
-      if (this.isWorkingDay(current)) {
+      if (this.isWorkingDay(current, assetType)) {
         tradingDays.push(new Date(current));
       }
       current.setDate(current.getDate() + 1);
@@ -175,12 +203,17 @@ class PnLCache {
       dailyRecords: records,
       lastModified: cached.lastModified,
       totalRecords: cached.dailyRecords.length,
-      filteredRecords: records.length
+      filteredRecords: records.length,
+      latestDate: cached.latestDate,
+      tradesFingerprint: cached.tradesFingerprint || null
     };
   }
 
-  // Set complete PnL history for a symbol
-  set(symbol, assetInfo, dailyRecords) {
+  // Set complete PnL history for a symbol. tradesFingerprint identifies the
+  // trade set the records were computed from, so updates can tell "new
+  // trading day" (incremental append) apart from "trade set changed"
+  // (full recompute required under the final-average-cost method).
+  set(symbol, assetInfo, dailyRecords, tradesFingerprint = null) {
     if (!dailyRecords || !Array.isArray(dailyRecords) || dailyRecords.length === 0) {
       console.warn(`⚠️ No daily records provided for ${symbol}`);
       return;
@@ -198,7 +231,8 @@ class PnLCache {
       },
       dailyRecords,
       lastModified: this.getLocalTimestamp(),
-      latestDate: dailyRecords[dailyRecords.length - 1].date
+      latestDate: dailyRecords[dailyRecords.length - 1].date,
+      tradesFingerprint
     };
 
     this.cache.set(symbol, cacheEntry);
@@ -241,7 +275,9 @@ class PnLCache {
       },
       dailyRecords: combinedRecords,
       lastModified: this.getLocalTimestamp(),
-      latestDate: combinedRecords[combinedRecords.length - 1].date
+      latestDate: combinedRecords[combinedRecords.length - 1].date,
+      // Appending days doesn't change the trade set the history was built from
+      tradesFingerprint: existing?.tradesFingerprint || null
     };
 
     this.cache.set(symbol, cacheEntry);
@@ -267,8 +303,15 @@ class PnLCache {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    const lastRecordDate = new Date(lastDate);
-    const missingDays = this.getTradingDaysBetween(lastRecordDate, today)
+    // Parse 'YYYY-MM-DD' as LOCAL midnight. new Date('YYYY-MM-DD') parses as
+    // UTC midnight (= the previous evening in western timezones), which made
+    // today's own record register as a missing day - so every check reported
+    // an update needed and triggered a recalculation, forever.
+    const [y, m, d] = String(lastDate).slice(0, 10).split('-').map(Number);
+    const lastRecordDate = new Date(y, m - 1, d);
+
+    const assetType = cached.assetInfo?.type || 's';
+    const missingDays = this.getTradingDaysBetween(lastRecordDate, today, assetType)
       .filter(date => date > lastRecordDate).length;
 
     return {
@@ -283,7 +326,7 @@ class PnLCache {
     const count = this.cache.size;
     console.warn(`🚨 WARNING: Deleting ALL ${count} PnL cache entries`);
     this.cache.clear();
-    this.saveCache();
+    this.saveNow(); // Destructive - persist immediately, not debounced
     console.log(`🧹 Cleared ${count} PnL cache entries`);
     return count;
   }
@@ -293,7 +336,7 @@ class PnLCache {
     const existed = this.cache.has(symbol);
     this.cache.delete(symbol);
     if (existed) {
-      this.saveCache();
+      this.saveNow(); // Destructive - persist immediately, not debounced
       console.log(`🧹 Cleared PnL cache for ${symbol}`);
     }
     return existed;

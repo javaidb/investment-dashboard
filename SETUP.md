@@ -117,25 +117,68 @@ npm run client
 - Current holdings analysis
 - Real-time portfolio value updates
 
-## CSV Format
+## CSV Format Support
 
-Your trading CSV should include these columns:
-- `symbol` - Stock/crypto symbol (e.g., AAPL, BTC)
+The system supports two CSV formats:
+
+### Crypto Exchange Format
+Your crypto trading CSV should include these columns:
+- `symbol` - Crypto symbol (e.g., BTC, ETH)
 - `date` - Transaction date (YYYY-MM-DD)
 - `action` - buy or sell
-- `quantity` - Number of shares/coins
-- `total amount` - Total amount in CAD (all amounts are processed as CAD)
-- `type` - 's' for stock or 'c' for crypto
-
-**Currency Handling**: All CSV amounts are processed as CAD. Current market prices (in USD) are automatically converted to CAD using real-time exchange rates for accurate profit/loss calculations.
+- `quantity` - Number of coins
+- `total amount` - Total amount in CAD
+- `type` - 'c' for crypto
 
 Example:
 ```csv
 symbol,date,action,quantity,total amount,type
-AAPL,2024-01-15,buy,10,1502.50,s
-AAPL,2024-02-20,sell,5,778.75,s
-BTC,2024-01-10,buy,0.5,22500.00,c
+BTC,2024-01-15,buy,0.5,22500.00,c
+ETH,2024-02-20,sell,2.0,5600.00,c
 ```
+
+### Wealthsimple Format
+Your Wealthsimple trading CSV should include these columns:
+- `date` - Transaction date (YYYY-MM-DD)
+- `transaction` - BUY or SELL (only these are processed)
+- `description` - Contains symbol and shares info
+- `amount` - Transaction amount in CAD (negative for BUY, positive for SELL)
+- `balance` - Account balance (ignored)
+
+Example:
+```csv
+date,transaction,description,amount,balance
+2024-01-15,BUY,"AAPL - Apple Inc: Bought 10.0000 shares",-1502.50,848.50
+2024-02-20,SELL,"AAPL - Apple Inc: Sold 5.0000 shares",778.75,1627.25
+```
+
+**File Organization**: Place crypto CSV files in the `crypto/` folder and Wealthsimple CSV files in the `wealthsimple/` folder. Empty files are automatically ignored.
+
+**Currency Handling**: All CSV amounts are processed as CAD. Current market prices (in USD) are automatically converted to CAD using real-time exchange rates for accurate profit/loss calculations.
+
+## Questrade API Sync (replaces manual Activities exports)
+
+Instead of downloading Activities CSVs from Questrade, the dashboard can pull trades directly from the official Questrade API.
+
+### One-time setup
+
+1. Log in to Questrade and open the **API centre** (App Hub → API centre).
+2. Click **Register a personal app**, give it a name (e.g. "Investment Dashboard").
+3. Click **Generate new token** — this produces a refresh token string.
+4. In the dashboard, go to the **Upload** page → **Questrade API Sync** card, paste the token, and click **Connect**.
+
+Alternatively, seed the first token via `server/.env`:
+
+```env
+QUESTRADE_REFRESH_TOKEN=your_token_here
+```
+
+### How it works
+
+- **Token rotation**: Questrade refresh tokens are single-use; each API session exchange returns a new one, which the server persists to `server/data/questrade/tokens.json` (git-ignored). If the server is offline long enough for the token to expire (~3 days unused), generate a new token and reconnect.
+- **Coexistence with CSVs**: existing `server/uploads/questrade/` CSVs remain the source of truth for the period they cover. The sync only counts API trades dated *after* the latest CSV coverage date (parsed from the `Activities_for_..._to_DDMonYYYY.csv` filenames), so nothing is ever double-counted. Keep the old CSVs — Questrade's API only serves ~16 months of history.
+- **Sync cadence**: click **Sync Now** on the Upload page, or let the built-in scheduler run it automatically on weekdays at 6pm. Each sync re-fetches a 7-day overlap window to catch late-settling trades, then reprocesses the portfolio if new trades arrived.
+- **Endpoints**: `GET /api/questrade/status`, `POST /api/questrade/token`, `POST /api/questrade/sync` (optional body `{ "startDate": "2026-01-01" }` to force a wider re-fetch).
 
 ## Troubleshooting
 

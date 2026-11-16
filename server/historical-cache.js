@@ -1,5 +1,60 @@
 const fs = require('fs');
 const path = require('path');
+const { lastSessionClose } = require('./utils/market-hours');
+
+/**
+ * A stored date reduced to the trading day it belongs to.
+ *
+ * Rows arrive as plain 'YYYY-MM-DD' from older writes and as full ISO
+ * timestamps from newer ones. The fast path avoids constructing a Date for the
+ * overwhelmingly common already-normalised case.
+ */
+function dayOfPoint(value) {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const parsed = new Date(value);
+  return isNaN(parsed.getTime()) ? null : parsed.toISOString().split('T')[0];
+}
+
+/** One row per day, earliest first, later writes winning. Never mutates input. */
+function dedupeByDay(points) {
+  if (!Array.isArray(points)) return { rows: [], duplicatesRemoved: 0 };
+
+  const byDay = new Map();
+  let seen = 0;
+  for (const point of points) {
+    if (!point || point.date == null) continue;
+    const day = dayOfPoint(point.date);
+    if (!day) continue;
+    seen++;
+    byDay.set(day, point.date === day ? point : { ...point, date: day });
+  }
+
+  const rows = Array.from(byDay.values())
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  return { rows, duplicatesRemoved: seen - rows.length };
+}
+
+/** Local calendar day 'YYYY-MM-DD' of a stored row date or a Date. */
+function dayKey(value) {
+  if (value instanceof Date) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+  }
+  return dayOfPoint(value);
+}
+
+/** Local midnight on a stored row's trading day (never UTC-shifted). */
+function localDay(value) {
+  const [y, m, d] = dayKey(value).split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+/** `lastModified` comes from getLocalTimestamp(): local wall-clock time with a 'Z' suffix. */
+function parseLocalTimestamp(value) {
+  if (!value) return null;
+  const parsed = new Date(String(value).replace(/Z$/, ''));
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
 
 /**
  * HistoricalDataCache - Append-Only Permanent Historical Price Data Storage
@@ -104,17 +159,27 @@ class HistoricalDataCache {
     this.migrateLegacyCacheIfNeeded();
     try {
       const files = fs.readdirSync(this.cacheDir).filter(f => f.endsWith('.json'));
+      const collapsed = [];
       for (const file of files) {
         try {
           const parsed = JSON.parse(fs.readFileSync(path.join(this.cacheDir, file), 'utf8'));
           const symbol = parsed.symbol || path.basename(file, '.json');
           const { symbol: _ignored, ...entry } = parsed;
+          // Normalised on the way in, so `this.cache` never holds two rows for
+          // one trading day. Done here rather than in `get` because many
+          // callers reach into `.cache` directly.
+          const { rows, duplicatesRemoved } = dedupeByDay(entry.data);
+          entry.data = rows;
+          if (duplicatesRemoved > 0) collapsed.push(`${symbol}×${duplicatesRemoved}`);
           this.cache.set(symbol, entry);
         } catch (fileError) {
           console.warn(`⚠️ Skipping unreadable historical cache file ${file}:`, fileError.message);
         }
       }
       console.log(`📦 Loaded ${this.cache.size} historical cache entries from ${this.cacheDir}`);
+      if (collapsed.length > 0) {
+        console.log(`🧹 Collapsed duplicate trading days in ${collapsed.length} symbols: ${collapsed.slice(0, 12).join(', ')}${collapsed.length > 12 ? ' …' : ''}`);
+      }
     } catch (error) {
       console.warn('⚠️ Could not load historical cache:', error.message);
       this.cache = new Map();
@@ -147,24 +212,33 @@ class HistoricalDataCache {
     return day >= 1 && day <= 5; // Monday = 1, Friday = 5
   }
 
-  // Get all missing trading days between a start date and today
-  getMissingTradingDays(lastDataDate) {
+  /**
+   * Trading days after the last cached day whose close should exist by now.
+   *
+   * Two bugs used to make every symbol look behind on every launch, so the whole
+   * history set was refetched each time:
+   *   - 'YYYY-MM-DD' parses as UTC midnight, which is the previous evening in
+   *     Eastern time, so the last cached day itself came back as missing.
+   *   - The window ran through today, but before 16:00 today has no close yet.
+   * Days are now read as local calendar days and the window ends at the last
+   * session that has actually closed (utils/market-hours lastSessionClose).
+   */
+  getMissingTradingDays(lastDataDate, through = lastSessionClose()) {
     const missingDays = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0); // Start of today
-    
+    const endDate = new Date(through);
+    endDate.setHours(0, 0, 0, 0);
+
     if (!lastDataDate) {
       // No existing data, return empty array (will trigger full fetch)
       return [];
     }
-    
-    const startDate = new Date(lastDataDate);
+
+    const startDate = localDay(lastDataDate);
     startDate.setDate(startDate.getDate() + 1); // Start from day after last data
-    startDate.setHours(0, 0, 0, 0);
-    
-    // Find all working days between lastDataDate and today (inclusive)
+
+    // Working days after the last cached day, through the last closed session
     const currentDate = new Date(startDate);
-    while (currentDate <= today) {
+    while (currentDate <= endDate) {
       if (this.isWorkingDay(currentDate)) {
         missingDays.push(new Date(currentDate));
       }
@@ -226,9 +300,19 @@ class HistoricalDataCache {
     // Get the last date in our data
     const sortedData = [...cached.data].sort((a, b) => new Date(b.date) - new Date(a.date));
     const lastDate = sortedData[0].date;
-    
+
     // Find missing trading days since last data date
-    const missingDays = this.getMissingTradingDays(lastDate);
+    const sessionClose = lastSessionClose();
+    const missingDays = this.getMissingTradingDays(lastDate, sessionClose);
+
+    // A bar for the last closed session that was written before its bell is an
+    // intraday partial (Yahoo includes the live bar mid-session), not the
+    // close — restate that day once the close exists
+    if (missingDays.length === 0 && dayKey(lastDate) === dayKey(sessionClose)) {
+      const written = parseLocalTimestamp(cached.lastModified);
+      if (written && written < sessionClose) missingDays.push(localDay(lastDate));
+    }
+
     const needsUpdate = missingDays.length > 0;
     
     return { 
@@ -242,13 +326,26 @@ class HistoricalDataCache {
   // Get cached historical data with optional period filtering
   get(symbol, period = null) {
     const cached = this.cache.get(symbol);
-    
+
     if (!cached || !cached.data) {
       return null;
     }
-    
-    let data = cached.data;
-    
+
+    // One row per trading day, before anything else looks at it.
+    //
+    // This store has been appended to for years and mixes date formats — plain
+    // 'YYYY-MM-DD' from older writes, full ISO timestamps from newer ones — so
+    // the same day can sit in it twice. Every caller that treats a row as a day
+    // (moving averages, RSI, momentum, EMAs) then computes over a window
+    // shorter than it believes: TNZ.TO carried 78 duplicates in a single year,
+    // which dragged its "200-day" average across only 122 real ones and put it
+    // above the current price.
+    //
+    // Later writes win, and the returned rows are copies — `get` used to sort
+    // the cached array in place.
+    const { rows, duplicatesRemoved } = dedupeByDay(cached.data);
+    let data = rows;
+
     // Filter data to requested period if specified
     if (period && Array.isArray(data)) {
       const periodDays = {
@@ -258,28 +355,26 @@ class HistoricalDataCache {
         '1y': 365,
         'max': null // Return all data
       };
-      
+
       const requestedDays = periodDays[period];
       if (requestedDays) {
         const cutoffDate = new Date();
         cutoffDate.setDate(cutoffDate.getDate() - requestedDays);
-        
+
         data = data.filter(point => new Date(point.date) >= cutoffDate);
       }
     }
-    
-    // Sort data by date (earliest first for consistency)
-    data.sort((a, b) => new Date(a.date) - new Date(b.date));
-    
+
     const updateStatus = this.needsUpdate(symbol);
-    
+
     return {
       symbol,
       data,
       lastModified: cached.lastModified,
       filteredPeriod: period,
-      totalDataPoints: cached.data ? cached.data.length : 0,
+      totalDataPoints: rows.length,
       filteredDataPoints: data.length,
+      duplicatesRemoved,
       needsUpdate: updateStatus.needsUpdate,
       lastDate: updateStatus.lastDate
     };
@@ -359,19 +454,24 @@ class HistoricalDataCache {
     let combinedData = [];
 
     if (existing && existing.data) {
-      // Merge existing data with new data, avoiding duplicates
-      const existingDates = new Set(existing.data.map(d => d.date));
-      const uniqueNewData = newData.filter(d => !existingDates.has(d.date));
-      
-      combinedData = [...existing.data, ...uniqueNewData];
-      console.log(`🔄 Incremental update for ${symbol}: added ${uniqueNewData.length} new data points`);
+      /**
+       * This is where the duplicates came from. The old guard was a Set of raw
+       * `date` strings, so '2026-08-05' and '2026-08-05T09:30:00.000Z' read as
+       * two different days and both got stored — TNZ.TO accumulated 78 of them
+       * in a year. Matching on the normalised day fixes it at the source.
+       *
+       * A same-day row now updates rather than being skipped, which is the
+       * right way round: a later write for a day is a fresher close, not a
+       * second day. Nothing is dropped that is not a restatement of a day the
+       * cache already had.
+       */
+      const before = existing.data.length;
+      combinedData = dedupeByDay([...existing.data, ...newData]).rows;
+      console.log(`🔄 Incremental update for ${symbol}: added ${combinedData.length - before} new data points`);
     } else {
-      combinedData = newData;
-      console.log(`🆕 Initial data for ${symbol}: ${newData.length} data points`);
+      combinedData = dedupeByDay(newData).rows;
+      console.log(`🆕 Initial data for ${symbol}: ${combinedData.length} data points`);
     }
-
-    // Sort by date to maintain chronological order
-    combinedData.sort((a, b) => new Date(a.date) - new Date(b.date));
 
     // Calculate date metadata
     const dateMetadata = this.calculateDateMetadata(combinedData);
@@ -481,30 +581,8 @@ class HistoricalDataCache {
 // Create singleton instance
 const historicalDataCache = new HistoricalDataCache();
 
-// Auto-refresh cache on startup (append-only, never delete)
-setTimeout(async () => {
-  try {
-    // Check for stale cache entries and refresh them
-    const stats = historicalDataCache.getStats();
-    if (stats.needsUpdateCount > 0) {
-      console.log(`🔄 Found ${stats.needsUpdateCount} historical cache entries needing updates, refreshing...`);
+// Startup refresh lives in startup-preload.js (ordered: portfolio assets
+// first, then the long tail), run by index.js and scripts/boot-sync.js.
 
-      // Import preloader dynamically to avoid circular dependency
-      const historicalDataPreloader = require('./historical-data-preloader');
-      const preloader = historicalDataPreloader;
-
-      const result = await preloader.prePopulateHistoricalCache();
-      if (result.success) {
-        console.log(`✅ Historical cache startup refresh completed: ${result.symbolsProcessed} symbols processed in ${result.duration}ms`);
-      } else {
-        console.log(`⚠️ Historical cache startup refresh: ${result.message}`);
-      }
-    } else {
-      console.log('✅ All historical cache entries are up to date, no startup refresh needed');
-    }
-  } catch (error) {
-    console.warn('⚠️ Historical cache startup refresh failed:', error.message);
-  }
-}, 10000); // Wait 10 seconds after startup to allow server to fully initialize
 
 module.exports = historicalDataCache;
