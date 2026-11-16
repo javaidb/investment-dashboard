@@ -26,7 +26,7 @@
  * tell you whether a trim is taxable — the card must say so.
  */
 import { FundamentalsReading, fundamentalsNote } from './fundamentals';
-import { SECTOR_POLICIES, PositionRole } from '../data/portfolio-framework';
+import { SECTOR_POLICIES, PositionRole, LIMITS } from '../data/portfolio-framework';
 import { SectorOverride } from '../data/framework-overrides';
 import { ResolvedPosition, sleeveMembers, sleeveValueOf } from './framework';
 
@@ -519,6 +519,12 @@ export interface TrimPolicy {
      * your loss on cost it does not enter the record.
      */
     insiderSelling: boolean;
+    /**
+     * Only propose a sale when the business itself is among the factors.
+     * Price falling, however far, then stays a watch: a decline is a reason to
+     * look at the company again, not a reason to sell it.
+     */
+    requireFundamentals: boolean;
   };
   /**
    * What a band is allowed to do.
@@ -649,6 +655,28 @@ export interface TrimPolicy {
     stretchedTrims: boolean;
     riskFactor: boolean;
     minDeteriorating: number;
+    /**
+     * Hold back an add while the price is stretched against the business, in
+     * either tier. A fall in price is not, by itself, good value.
+     */
+    gateValuation: boolean;
+    /** Hold back an add while the business is getting worse: reassess first. */
+    gateDeteriorating: boolean;
+    /**
+     * Propose taking `richTrimPct` off a position in profit whose price is
+     * stretched against the business. The one trim that is about value rather
+     * than about the chart: a price that has run is not a reason to sell, a
+     * price the business cannot justify is.
+     */
+    trimWhenRich: boolean;
+    richTrimPct: number;
+    /**
+     * Propose reducing by `deterioratingTrimPct` when `minDeteriorating`
+     * separate signs say the business is getting worse — whatever the price
+     * is doing, and whether or not the position is under water.
+     */
+    reduceWhenDeteriorating: boolean;
+    deterioratingTrimPct: number;
   };
   /**
    * A correction, bought in tranches as its waves complete.
@@ -861,6 +889,7 @@ export const DEFAULT_TRIM_POLICY: TrimPolicy = {
     recordMinEdgePct: 15,
     recordHorizonDays: 60,
     insiderSelling: true,
+    requireFundamentals: false,
   },
   bands: { decide: false, offBandScale: 0.5 },
   audit: { enabled: true, strict: false },
@@ -874,6 +903,12 @@ export const DEFAULT_TRIM_POLICY: TrimPolicy = {
     stretchedTrims: true,
     riskFactor: true,
     minDeteriorating: 2,
+    gateValuation: true,
+    gateDeteriorating: true,
+    trimWhenRich: true,
+    richTrimPct: 15,
+    reduceWhenDeteriorating: true,
+    deterioratingTrimPct: 25,
   },
   correction: {
     enabled: true,
@@ -904,7 +939,7 @@ export const DEFAULT_TRIM_POLICY: TrimPolicy = {
 
 export type TrimTrigger =
   | 'exit' | 'risk-exit' | 'above-build-target' | 'oversized' | 'sector-cap'
-  | 'profit-target' | 'target-reached'
+  | 'profit-target' | 'target-reached' | 'valuation' | 'deteriorating'
   | 'losing-support' | 'extended' | 'above-trend';
 
 /**
@@ -923,6 +958,10 @@ const TRIGGER_RANK: Record<TrimTrigger, number> = {
   'profit-target': 2,
   // The same kind of instruction as a rung: a price you named in advance
   'target-reached': 2,
+  // The business getting worse is a claim about whether to own it; a rich
+  // price is a claim about how much. Both outrank anything read off a chart.
+  'deteriorating': 0.7,
+  'valuation': 2.5,
   'losing-support': 3,
   'extended': 4,
   'above-trend': 5,
@@ -1147,6 +1186,12 @@ export interface TrimEngineInput {
   indicators?: Record<string, TrimIndicators>;
   /** The market's own state, so a risk exit can tell whose weakness it is seeing. */
   market?: MarketContext | null;
+  /**
+   * Cash on hand and the share of sleeve-plus-cash to keep in reserve. Adds
+   * are scaled so that together they leave the reserve intact. Absent or null:
+   * cash is not known, and nothing is scaled on a guess.
+   */
+  cash?: { balanceCAD: number; minPct: number } | null;
   policy?: Partial<TrimPolicy>;
 }
 
@@ -1412,6 +1457,51 @@ export function mergePolicy(partial?: Partial<TrimPolicy>): TrimPolicy {
   };
 }
 
+/**
+ * The rules, set for owning businesses for years rather than trading them.
+ *
+ * Decisions come from the business and its price; the chart is confirmation.
+ * Applied to a policy, this:
+ *
+ *  - stops selling because a price rose: the profit ladder, "ran hot",
+ *    "above trend" and "losing support" no longer propose trims. What trims
+ *    instead is a price the business cannot justify.
+ *  - stops holding because a price fell: "never sell at a loss" is off. What
+ *    you paid is not a reason to keep something.
+ *  - stops selling because a price fell: a risk sale needs the business among
+ *    its reasons. A decline alone is a watch.
+ *  - stops adding to recover a loss: no larger add for being under water, and
+ *    no adds on positions marked for exit.
+ *  - holds every add, in either tier, to the business first: not weak, not
+ *    getting worse, not stretched.
+ *
+ * Everything not listed keeps your own setting. Nothing here is proven by the
+ * backtests — fundamentals have no history to replay — so this is a choice of
+ * approach, graded only by the live record.
+ */
+export function withLongTermApproach(p: TrimPolicy): TrimPolicy {
+  return mergePolicy({
+    ...p,
+    neverSellAtALoss: false,
+    ladder: { ...p.ladder, enabled: false },
+    spike: { ...p.spike, enabled: false },
+    aboveTrend: { ...p.aboveTrend, enabled: false },
+    losingSupport: { ...p.losingSupport, enabled: false },
+    reclaim: { ...p.reclaim, includeExits: false, underwaterMultiplier: 1 },
+    riskExit: { ...p.riskExit, requireFundamentals: true },
+    fundamentals: {
+      ...p.fundamentals,
+      enabled: true, gateAdds: true, anchorsOnly: false, gateValuation: true, gateDeteriorating: true,
+      trimWhenRich: true, reduceWhenDeteriorating: true, riskFactor: true,
+    },
+  });
+}
+
+/** Whether a policy already matches `withLongTermApproach`. */
+export function isLongTermApproach(p: TrimPolicy): boolean {
+  return JSON.stringify(withLongTermApproach(p)) === JSON.stringify(mergePolicy(p));
+}
+
 /** Where the user's tuned policy lives — the Action Board edits it, Confluence reads it. */
 export const TRIM_POLICY_KEY = 'trim-policy-v1';
 
@@ -1430,7 +1520,8 @@ function num(v: string | number | null | undefined): number | null {
 const money = (v: number) => `$${Math.round(v).toLocaleString('en-CA')}`;
 
 function sectorCapOf(sector: string, overrides?: Record<string, SectorOverride>): number | undefined {
-  return overrides?.[sector]?.cap ?? SECTOR_POLICIES[sector]?.cap;
+  // Your cap for it, then the hand-set one, then the default for any sector
+  return overrides?.[sector]?.cap ?? SECTOR_POLICIES[sector]?.cap ?? LIMITS.sectorCapPct ?? undefined;
 }
 
 /**
@@ -1688,7 +1779,7 @@ export interface AddCandidate {
    * `unroled` has no band to size against, `at-cap` is already full size,
    * `weak-business` is held back by the scorecard — see `policy.fundamentals`.
    */
-  informational?: 'unroled' | 'at-cap' | 'weak-business' | 'poor-odds';
+  informational?: 'unroled' | 'at-cap' | 'at-ceiling' | 'weak-business' | 'poor-odds';
   /** Set with `weak-business` and `poor-odds`: the objection, in words. */
   heldBack?: string;
   /** What this add risks and what it reaches for. See `policy.odds`. */
@@ -2370,6 +2461,8 @@ export interface PositionAction {
 
 export interface ActionBoardResult {
   sleeveValue: number;
+  /** Where cash stands against its reserve, when a balance was given. */
+  cash?: { balanceCAD: number; pct: number; reserveCAD: number; freeCAD: number; askedCAD: number };
   postTrimSleeveValue: number;
   actions: PositionAction[];
   trim: TrimResult;
@@ -2554,8 +2647,22 @@ function addCandidate(
   // one is about leaving, and the scorecard already agrees with leaving.
   const fnd = policy.fundamentals;
   const reading = rawInd?.fundamentals ?? null;
-  const weakBusiness = fnd.enabled && fnd.gateAdds && !onExit && !unroled
-    && (!fnd.anchorsOnly || isAnchor) && reading?.quality === 'weak';
+  const gated = fnd.enabled && !onExit && !unroled && !!reading;
+  // The ceiling is a risk limit, not a preference about size: the most that may
+  // ride on one company. A cap shrinks an add; the ceiling stops it.
+  const atCeiling = !onExit && !unroled && fw.ceilingPct != null && currentPct >= fw.ceilingPct;
+  const objection: string | null = atCeiling
+    ? `it is already ${currentPct.toFixed(1)}% of the sleeve, at or past the ${fw.ceilingPct}% ceiling for any one stock`
+    : !gated ? null
+    : fnd.gateAdds && (!fnd.anchorsOnly || isAnchor) && reading!.quality === 'weak'
+      ? `the scorecard rates the business weak — ${reading!.passed} of ${reading!.counted} checks pass`
+        + (reading!.failing.length ? `, failing ${reading!.failing.join(', ')}` : '')
+    : fnd.gateDeteriorating && reading!.deteriorating.length >= fnd.minDeteriorating
+      ? `the business is getting worse — ${reading!.deteriorating.join('; ')}. Reassess it before adding`
+    : fnd.gateValuation && reading!.clearlyRich
+      ? `the price is stretched against the business${reading!.valuationNote ? ` (${reading!.valuationNote})` : ''}. A lower price is not the same as good value`
+    : null;
+  const weakBusiness = objection != null;
   const addCAD = unroled || weakBusiness || poorOdds ? 0 : Math.min(wanted, headroom);
   const tranche = wave && trigger === 'correction'
     ? { index: wave.earned, of: wave.of, planCAD: wavePlanCAD, filledCAD: wave.filledCAD }
@@ -2584,10 +2691,9 @@ function addCandidate(
         addShares: 0,
         signals,
         onExit,
-        informational: unroled ? 'unroled' : weakBusiness ? 'weak-business' : poorOdds ? 'poor-odds' : 'at-cap',
-        heldBack: weakBusiness && reading
-          ? `the scorecard rates the business weak — ${reading.passed} of ${reading.counted} checks pass`
-            + (reading.failing.length ? `, failing ${reading.failing.join(', ')}` : '')
+        informational: unroled ? 'unroled' : atCeiling ? 'at-ceiling' : weakBusiness ? 'weak-business' : poorOdds ? 'poor-odds' : 'at-cap',
+        heldBack: objection != null
+          ? objection
           : poorOdds && odds
             ? `the odds are ${odds.ratio!.toFixed(1)} to 1, under the ${minRatio} to 1 it needs${riskOff ? ' in risk-off conditions' : ''} — ${oddsNote(odds)}`
             : undefined,
@@ -2629,6 +2735,8 @@ function trimTag(c: TrimCandidate): string {
     case 'oversized': return 'OVER CAP';
     case 'sector-cap': return 'SECTOR CAP';
     case 'target-reached': return 'AT TARGET';
+    case 'valuation': return 'RICH';
+    case 'deteriorating': return 'DETERIORATING';
     case 'above-build-target': return 'OVER TGT';
     case 'profit-target': return `LOCK +${c.ladder?.rungAtGainPct ?? ''}%`;
     case 'losing-support': return 'LOSING SUPPORT';
@@ -2639,6 +2747,7 @@ function trimTag(c: TrimCandidate): string {
 }
 
 function addTag(a: AddCandidate): string {
+  if (a.informational === 'at-ceiling') return 'AT CEILING';
   if (a.informational === 'weak-business') return 'HELD BACK';
   if (a.informational === 'poor-odds') return 'POOR ODDS';
   switch (a.trigger) {
@@ -3272,8 +3381,34 @@ export function computePositionActions(input: TrimEngineInput): ActionBoardResul
     });
   }
 
+  // ── cash: adds cannot spend the reserve ──────────────────────────────
+  let cash: ActionBoardResult['cash'];
+  if (input.cash && Number.isFinite(input.cash.balanceCAD)) {
+    const { balanceCAD, minPct } = input.cash;
+    const base = sleeveValue + balanceCAD;
+    const reserveCAD = (minPct / 100) * base;
+    const freeCAD = Math.max(0, balanceCAD - reserveCAD);
+    const buying = actions.filter(a => a.direction === 'add' && !a.suppressed && a.amountCAD > 0);
+    const askedCAD = buying.reduce((s, a) => s + a.amountCAD, 0);
+    cash = { balanceCAD, pct: base > 0 ? (balanceCAD / base) * 100 : 0, reserveCAD, freeCAD, askedCAD };
+    if (askedCAD > freeCAD) {
+      const f = askedCAD > 0 ? freeCAD / askedCAD : 0;
+      const note = `${money(balanceCAD)} in cash, of which ${money(reserveCAD)} is the ${minPct}% reserve — ${money(freeCAD)} free for ${money(askedCAD)} of adds`
+        + (f > 0 ? `, so each is scaled ×${f.toFixed(2)}` : ': nothing is free, so no add is sized until cash is above the reserve');
+      for (const a of buying) {
+        a.amountCAD *= f;
+        a.shares *= f;
+        a.points = a.points?.map(pt => (pt.k === 'Add now'
+          ? { ...pt, v: f > 0 ? `${money(a.amountCAD)} · ${sharesText(a.shares)}` : 'nothing — cash is at or under its reserve' }
+          : pt));
+        a.points = withExtras(a.points, [{ k: 'Cash', v: note }]);
+      }
+    }
+  }
+
   return {
     sleeveValue,
+    cash,
     postTrimSleeveValue: trim.postTrimSleeveValue,
     actions,
     trim,
@@ -3564,7 +3699,8 @@ export function computeTrimCandidates(input: TrimEngineInput): TrimResult {
           trimCAD: amount,
           label: hit.trigger === 'exit'
             ? 'Exit verdict'
-            : `${currentPct.toFixed(1)}% vs ${hit.bandHi}% ${hit.trigger === 'oversized' ? 'cap' : 'target'}`,
+            : `${currentPct.toFixed(1)}% vs ${hit.bandHi}% ${hit.trigger === 'oversized' ? 'cap' : 'target'}`
+              + (fw?.ceilingPct != null && currentPct > fw.ceilingPct ? ` — past the ${fw.ceilingPct}% ceiling for any one stock` : ''),
         });
       }
     }
@@ -3595,6 +3731,23 @@ export function computeTrimCandidates(input: TrimEngineInput): TrimResult {
         label: `At ${whose}: $${px!.toFixed(2)} vs $${tgt!.toFixed(2)}`
           + (px! >= tgt! ? ` (${((px! / tgt! - 1) * 100).toFixed(0)}% past it)` : ` (${((1 - px! / tgt!) * 100).toFixed(1)}% short)`)
           + ` — take ${policy.riskTrim.targetTrimPct}%`,
+      });
+    }
+
+    // ── 1d. what the business and its price say ──────────────────────────
+    const biz = policy.fundamentals.enabled ? tInd?.fundamentals : null;
+    if (biz && policy.fundamentals.reduceWhenDeteriorating && biz.deteriorating.length >= policy.fundamentals.minDeteriorating) {
+      proposals.push({
+        trigger: 'deteriorating',
+        trimCAD: p.marketValue * (policy.fundamentals.deterioratingTrimPct / 100),
+        label: `The business is getting worse: ${biz.deteriorating.join('; ')} — reduce by ${policy.fundamentals.deterioratingTrimPct}% and reassess`,
+      });
+    }
+    if (biz && policy.fundamentals.trimWhenRich && biz.clearlyRich && (unrealizedPnLPct ?? 0) > 0) {
+      proposals.push({
+        trigger: 'valuation',
+        trimCAD: p.marketValue * (policy.fundamentals.richTrimPct / 100),
+        label: `The price is stretched against the business${biz.valuationNote ? ` (${biz.valuationNote})` : ''} — take ${policy.fundamentals.richTrimPct}%`,
       });
     }
 
@@ -3744,7 +3897,9 @@ export function computeTrimCandidates(input: TrimEngineInput): TrimResult {
     const kinds = risk.map(riskKind);
     // Evidence is anything that is not the price itself: the symbol's record,
     // the people inside the company, or the company's own accounts
-    const hasEvidence = kinds.some(k => k === 'record' || k === 'dips' || k === 'insider' || k === 'fundamentals');
+    const hasEvidence = rx.requireFundamentals
+      ? kinds.includes('fundamentals')
+      : kinds.some(k => k === 'record' || k === 'dips' || k === 'insider' || k === 'fundamentals');
     // The record is kept by the four factors that can be replayed; your loss
     // on cost is not one of them
     const replayable = kinds.filter(k => k !== 'loss' && k !== 'insider' && k !== 'fundamentals').length;
@@ -3824,7 +3979,7 @@ export function computeTrimCandidates(input: TrimEngineInput): TrimResult {
     // overrules the instruction, so both are exempt. (Free carry's 50% rung
     // would otherwise be quietly cut to 33% and stop being free carry.)
     const explicitSize = isExit || winner.trigger === 'profit-target' || winner.trigger === 'risk-exit'
-      || winner.trigger === 'target-reached';
+      || winner.trigger === 'target-reached' || winner.trigger === 'valuation' || winner.trigger === 'deteriorating';
     let trimCAD = rawTrimCAD;
     let capReason: TrimCandidate['capReason'];
     // Under its band and being trimmed on a chart reading: smaller, not vetoed

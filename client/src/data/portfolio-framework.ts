@@ -51,26 +51,93 @@ export interface RoleTier {
   capLabel: string;
 }
 
+/**
+ * The portfolio's limits, as defaults you can override.
+ *
+ * The shape is core-and-satellite: about 70% in core holdings, about 20% in
+ * growth holdings, and 5–15% kept in cash. The two tiers carry it — Anchor is
+ * the core tier and Speculative is the growth tier.
+ *
+ *   A position      1–5% of the sleeve in either tier, and never past
+ *                   `ceilingPct` whatever its own cap says.
+ *   Core (Anchor)   at least `core.sleeveFloor` of the sleeve between them.
+ *   Growth (Spec.)  at most `growth.sleeveCap` between them.
+ *   A sector        at most `sectorCapPct`, where you have set no cap of
+ *                   your own for it.
+ *   Holdings        `minPositions`–`maxPositions` names.
+ *   Cash            `cash.minPct`–`cash.maxPct` of sleeve plus cash. The
+ *                   balance is typed in: nothing in the app knows it.
+ *
+ * These are starting points, not rules of nature. Each can be changed from the
+ * Targets tab (Rules → Sizing), a single position can still carry its own
+ * floor, cap or build target, and a single sector its own cap.
+ */
+export interface PortfolioLimits {
+  core: { floor: number; cap: number; sleeveFloor: number };
+  growth: { floor: number; cap: number; sleeveCap: number };
+  ceilingPct: number;
+  /** null: no default — only sectors you have capped are capped. */
+  sectorCapPct: number | null;
+  minPositions: number;
+  maxPositions: number;
+  cash: { minPct: number; maxPct: number; balanceCAD: number | null; asOf: string | null };
+}
+
+export const DEFAULT_LIMITS: PortfolioLimits = {
+  core: { floor: 1, cap: 5, sleeveFloor: 70 },
+  growth: { floor: 1, cap: 5, sleeveCap: 20 },
+  ceilingPct: 8,
+  sectorCapPct: 25,
+  minPositions: 15,
+  maxPositions: 25,
+  cash: { minPct: 5, maxPct: 15, balanceCAD: null, asOf: null },
+};
+
+/** The limits in force: the defaults with your overrides applied. Read, never assign. */
+export const LIMITS: PortfolioLimits = JSON.parse(JSON.stringify(DEFAULT_LIMITS));
+
 export const ROLE_TIERS: Record<PositionRole, RoleTier> = {
+  // The core tier
   Anchor: {
     label: 'Anchor', icon: '⚓', color: '#818cf8', bg: 'rgba(99,102,241,0.15)',
-    position: { floor: 8, cap: 15 },
-    // 70, not 55: with Supporting gone and the queue near empty, anchors land
-    // around 84% of the sleeve, so a 55% floor could never bind.
-    sleeve:   { floor: 70 },
+    position: { floor: DEFAULT_LIMITS.core.floor, cap: DEFAULT_LIMITS.core.cap },
+    sleeve:   { floor: DEFAULT_LIMITS.core.sleeveFloor },
     floorLabel: 'Min meaningful',
     capLabel:   'Max concentration',
   },
+  // The growth tier
   Speculative: {
     label: 'Speculative', icon: '●', color: '#fbbf24', bg: 'rgba(245,158,11,0.15)',
-    // 2–4, not 1.5–3: a 1.5% floor permits 10 concurrent theses (15 ÷ 1.5),
-    // which is more than anyone tracks honestly alongside a full anchor sleeve.
-    position: { floor: 2, cap: 4 },
-    sleeve:   { cap: 15 },
+    position: { floor: DEFAULT_LIMITS.growth.floor, cap: DEFAULT_LIMITS.growth.cap },
+    sleeve:   { cap: DEFAULT_LIMITS.growth.sleeveCap },
     floorLabel: 'Min meaningful',
     capLabel:   'Max loss budget',
   },
 };
+
+/** One level of nesting is all the limits have. */
+export type LimitOverrides = { [K in keyof PortfolioLimits]?: PortfolioLimits[K] extends object ? Partial<PortfolioLimits[K]> : PortfolioLimits[K] };
+
+/**
+ * Put a set of overrides in force. The tiers and the position cap are the
+ * same objects every view already reads, so they are updated in place rather
+ * than every reader being taught a second source.
+ */
+export function applyLimits(overrides: LimitOverrides = {}): PortfolioLimits {
+  const d = DEFAULT_LIMITS;
+  Object.assign(LIMITS, {
+    ...d, ...overrides,
+    core: { ...d.core, ...overrides.core },
+    growth: { ...d.growth, ...overrides.growth },
+    cash: { ...d.cash, ...overrides.cash },
+  });
+  ROLE_TIERS.Anchor.position = { floor: LIMITS.core.floor, cap: LIMITS.core.cap };
+  ROLE_TIERS.Anchor.sleeve = { floor: LIMITS.core.sleeveFloor };
+  ROLE_TIERS.Speculative.position = { floor: LIMITS.growth.floor, cap: LIMITS.growth.cap };
+  ROLE_TIERS.Speculative.sleeve = { cap: LIMITS.growth.sleeveCap };
+  TOTAL_POSITION_CAP = LIMITS.maxPositions;
+  return LIMITS;
+}
 
 /**
  * Not a tier — a dated waiting room. Capped so it cannot quietly become the
@@ -82,8 +149,11 @@ export const QUEUE_POLICY = {
   defaultReviewDays: 90,
 };
 
-/** Attention is global, not per-tier: the real cap on a personal portfolio. */
-export const TOTAL_POSITION_CAP = 20;
+/**
+ * Attention is global, not per-tier: the real cap on a personal portfolio.
+ * Follows `LIMITS.maxPositions`; reassigned by `applyLimits`.
+ */
+export let TOTAL_POSITION_CAP = DEFAULT_LIMITS.maxPositions;
 
 /**
  * Temporarily out of scope for framework targets and price targets.
@@ -134,13 +204,12 @@ export interface SectorPolicy {
 }
 
 /**
- * Caps are the user's own hand-set values, carried over unchanged. They sum to
- * 111%, which is legal: ceilings are not a partition and do not need to sum to
- * 100. That is the whole reason the sum-to-100 problem disappears rather than
- * needing to be solved.
+ * Hand-set caps, none above the 25% default for a single sector. They do not
+ * need to sum to 100: ceilings are not a partition. A sector with no cap here
+ * and none of your own gets `LIMITS.sectorCapPct`.
  */
 export const SECTOR_POLICIES: Record<string, SectorPolicy> = {
-  'Tech':               { cap: 35 },
+  'Tech':               { cap: 25 },
   'Healthcare':         { cap: 20 },
   'Energy':             { cap: 15 },
   'Broad Market':       { cap: 9 },

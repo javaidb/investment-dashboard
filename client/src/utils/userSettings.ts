@@ -18,6 +18,7 @@ export const SYNCED_KEYS = [
   'portfolio-framework-locks',
   'timing-user-targets',
   'trim-policy-v1',
+  'portfolio-framework-limits-v1',
 ] as const;
 
 /** Views already listen for this to re-read localStorage. */

@@ -1,6 +1,7 @@
 import { scoreReplay, scoreLive, kindOfTag, verdictOf, UniverseBacktest, ReplaySnapshot, UniverseBatch } from './boardReplay';
 import { DEFAULT_TRIM_POLICY } from './trimEngine';
 import { ResolvedPosition } from './framework';
+import { applyLimits } from '../data/portfolio-framework';
 
 /**
  * These suites describe the engine with bands allowed to decide a trade: over
@@ -10,6 +11,9 @@ import { ResolvedPosition } from './framework';
  * every band rule keeps being tested exactly as it was.
  */
 DEFAULT_TRIM_POLICY.bands.decide = true;
+// Likewise the 25% default for a sector with no cap of its own: these suites
+// park the rest of the sleeve in one made-up sector. Covered in limits.test.ts.
+applyLimits({ sectorCapPct: null });
 
 const anchor = (symbol: string): ResolvedPosition => ({ symbol, sector: 'Tech', role: 'Anchor', floorPct: 8, capPct: 15 });
 const filler = { symbol: 'FILL', shares: 100, marketValue: 81000, totalCost: 81000, sector: 'Filler', type: 's' };

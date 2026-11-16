@@ -3,10 +3,14 @@ import {
   ROLE_TIERS,
   QUEUE_POLICY,
   PositionRole,
+  LIMITS,
+  LimitOverrides,
+  PortfolioLimits,
+  applyLimits,
 } from '../data/portfolio-framework';
 import { ExitCondition } from '../data/framework-overrides';
 import { PositionOverride, OverrideMap } from '../data/framework-overrides';
-import { persistSetting, notifyFrameworkChanged } from './userSettings';
+import { persistSetting, notifyFrameworkChanged, FRAMEWORK_CHANGED_EVENT } from './userSettings';
 
 /**
  * Position framework resolution — POSITION_SEEDS defaults with the user's
@@ -18,6 +22,47 @@ import { persistSetting, notifyFrameworkChanged } from './userSettings';
  * whether it is overweight).
  */
 export const FRAMEWORK_OVERRIDES_KEY = 'portfolio-framework-positions-v2';
+
+/** Your changes to the portfolio limits; everything not listed is the default. */
+export const LIMITS_KEY = 'portfolio-framework-limits-v1';
+
+export function loadLimitOverrides(): LimitOverrides {
+  try { return JSON.parse(localStorage.getItem(LIMITS_KEY) ?? '{}') || {}; }
+  catch { return {}; }
+}
+
+/** Change some limits. Merged into what is stored, put in force, and synced. */
+export function saveLimits(patch: LimitOverrides): PortfolioLimits {
+  const cur = loadLimitOverrides();
+  const next: LimitOverrides = {
+    ...cur, ...patch,
+    ...(patch.core ? { core: { ...cur.core, ...patch.core } } : {}),
+    ...(patch.growth ? { growth: { ...cur.growth, ...patch.growth } } : {}),
+    ...(patch.cash ? { cash: { ...cur.cash, ...patch.cash } } : {}),
+  };
+  persistSetting(LIMITS_KEY, next);
+  applyLimits(next);
+  notifyFrameworkChanged();
+  return LIMITS;
+}
+
+/** Back to the defaults. The cash balance is a fact, not a limit, and is kept. */
+export function resetLimits(): PortfolioLimits {
+  const { balanceCAD, asOf } = LIMITS.cash;
+  const next: LimitOverrides = balanceCAD != null ? { cash: { balanceCAD, asOf } } : {};
+  persistSetting(LIMITS_KEY, next);
+  applyLimits(next);
+  notifyFrameworkChanged();
+  return LIMITS;
+}
+
+// In force from the first render, and again whenever settings arrive from the
+// server or another view writes them. Registered at module load so it runs
+// before any view re-reads the framework in response to the same event.
+if (typeof window !== 'undefined') {
+  applyLimits(loadLimitOverrides());
+  window.addEventListener(FRAMEWORK_CHANGED_EVENT, () => { applyLimits(loadLimitOverrides()); });
+}
 
 export function loadFrameworkOverrides(): OverrideMap {
   try { return JSON.parse(localStorage.getItem(FRAMEWORK_OVERRIDES_KEY) ?? '{}'); }
@@ -68,6 +113,8 @@ export interface ResolvedPosition {
   role: PositionRole | null;
   floorPct?: number;
   capPct?: number;
+  /** The most any one stock may be, whatever its own cap says. */
+  ceilingPct?: number;
   buildTarget?: number;
   verdict?: 'sell' | 'decide';
   excludeFromSleeve?: boolean;
@@ -102,6 +149,7 @@ export function resolveFramework(
     role,
     floorPct: ov?.floorPct ?? tier?.position.floor,
     capPct: ov?.capPct ?? tier?.position.cap,
+    ceilingPct: role ? LIMITS.ceilingPct : undefined,
     buildTarget: 'buildTarget' in (ov ?? {})
       ? (ov!.buildTarget ?? undefined)
       : (ov?.role ? undefined : base?.buildTarget),

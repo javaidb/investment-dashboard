@@ -1,5 +1,10 @@
 import { computePositionActions, computeTrimCandidates, DEFAULT_TRIM_POLICY, TrimIndicators, TrimPolicy, TrimPosition } from './trimEngine';
 import { ResolvedPosition } from './framework';
+import { applyLimits } from '../data/portfolio-framework';
+
+// The rest of the sleeve sits in one made-up sector here; the 25% default for
+// a sector with no cap of its own is covered in limits.test.ts
+applyLimits({ sectorCapPct: null });
 
 /** The shipped default: a band sets how much, never whether. */
 const P = DEFAULT_TRIM_POLICY;

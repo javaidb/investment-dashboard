@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
-import { TrimPolicy, LADDER_PRESETS, DEFAULT_TRIM_POLICY } from '../utils/trimEngine';
+import { LIMITS, LimitOverrides, PortfolioLimits } from '../data/portfolio-framework';
+import { saveLimits, resetLimits } from '../utils/framework';
+import { TrimPolicy, LADDER_PRESETS, DEFAULT_TRIM_POLICY, withLongTermApproach, isLongTermApproach } from '../utils/trimEngine';
 
 const mono = "'IBM Plex Mono', 'Courier New', monospace";
 const C = {
@@ -146,6 +148,10 @@ type Tab = 'general' | 'trim' | 'add' | 'risk' | 'sizing';
 
 const RulesPanel: React.FC<{ policy: TrimPolicy; onChange: (p: TrimPolicy) => void }> = ({ policy, onChange }) => {
   const [tab, setTab] = useState<Tab>('general');
+  // The limits live beside the rules, not in them: other views read them too
+  const [lim, setLim] = useState<PortfolioLimits>(() => ({ ...LIMITS }));
+  const limits = (patch: LimitOverrides) => setLim({ ...saveLimits(patch) });
+  const today = () => new Date().toLocaleDateString('en-CA');
   const [confirmReset, setConfirmReset] = useState(false);
 
   const set = (patch: Partial<TrimPolicy>) => onChange({ ...policy, ...patch });
@@ -199,6 +205,30 @@ const RulesPanel: React.FC<{ policy: TrimPolicy; onChange: (p: TrimPolicy) => vo
 
       {tab === 'general' && (
         <div>
+          <Rule
+            name="Long-term approach"
+            more={<>
+              <Line>Stops selling because a price rose: the profit ladder, “ran hot”, “above trend” and “losing support” no longer propose trims. A price the business cannot justify does.</Line>
+              <Line>Stops holding because a price fell: “never sell at a loss” goes off. And stops selling because a price fell: a risk sale needs the business among its reasons.</Line>
+              <Line>Stops adding to recover a loss: no larger add for being under water, none on positions marked for exit.</Line>
+              <Line>Holds every add, in either tier, to the business first: not weak, not getting worse, not stretched.</Line>
+              <Line dim>Everything else keeps your own setting. It changes the switches below; you can still change any of them afterwards.</Line>
+            </>}
+          >
+            <Line>
+              Decide from the business and its price, and use the chart only as confirmation.
+              {isLongTermApproach(p)
+                ? <b style={{ color: C.accent }}>In force.</b>
+                : (
+                  <button
+                    onClick={() => onChange(withLongTermApproach(p))}
+                    style={{ fontFamily: mono, fontSize: 11, fontWeight: 700, color: C.accent, background: 'transparent', border: `1px solid ${C.accent}66`, borderRadius: 4, padding: '2px 8px', cursor: 'pointer' }}
+                  >
+                    Apply to my rules
+                  </button>
+                )}
+            </Line>
+          </Rule>
           <Rule
             name="Follow the record" on={p.audit.enabled} onToggle={() => aud({ enabled: !p.audit.enabled })}
             more={<>
@@ -457,6 +487,15 @@ const RulesPanel: React.FC<{ policy: TrimPolicy; onChange: (p: TrimPolicy) => vo
               <Opt on={p.fundamentals.gateAdds} onClick={() => fnd({ gateAdds: !p.fundamentals.gateAdds })}>Hold back an add to a business the scorecard rates weak. The signal still shows, with no size.</Opt>
               <Opt on={p.fundamentals.anchorsOnly} onClick={() => fnd({ anchorsOnly: !p.fundamentals.anchorsOnly })}>…for Anchors only. A Speculative is held for what the business might become.</Opt>
               <Opt on={p.fundamentals.stretchedTrims} onClick={() => fnd({ stretchedTrims: !p.fundamentals.stretchedTrims })}>Make a chart-based trim one step larger when the price is stretched against the business.</Opt>
+              <Opt on={p.fundamentals.gateValuation} onClick={() => fnd({ gateValuation: !p.fundamentals.gateValuation })}>Hold back an add while the price is clearly stretched against the business: at least two price checks, all failing.</Opt>
+              <Opt on={p.fundamentals.gateDeteriorating} onClick={() => fnd({ gateDeteriorating: !p.fundamentals.gateDeteriorating })}>Hold back an add while the business is getting worse.</Opt>
+              <Opt on={p.fundamentals.trimWhenRich} onClick={() => fnd({ trimWhenRich: !p.fundamentals.trimWhenRich })}>
+                Propose taking <N value={p.fundamentals.richTrimPct} step={5} max={100} onChange={v => fnd({ richTrimPct: v })} />% off a position in profit whose price is stretched.
+              </Opt>
+              <Opt on={p.fundamentals.reduceWhenDeteriorating} onClick={() => fnd({ reduceWhenDeteriorating: !p.fundamentals.reduceWhenDeteriorating })}>
+                Propose reducing by <N value={p.fundamentals.deterioratingTrimPct} step={5} max={100} onChange={v => fnd({ deterioratingTrimPct: v })} />% when the business is getting worse.
+              </Opt>
+              <Opt on={p.riskExit.requireFundamentals} onClick={() => rx({ requireFundamentals: !p.riskExit.requireFundamentals })}>Only propose a risk sale when the business is among its reasons; price alone stays a watch.</Opt>
               <Opt on={p.fundamentals.riskFactor} onClick={() => fnd({ riskFactor: !p.fundamentals.riskFactor })}>Count the business getting worse as a risk factor…</Opt>
               <Line>…once <N value={p.fundamentals.minDeteriorating} min={1} max={4} width={44} onChange={v => fnd({ minDeteriorating: v })} /> separate signs agree: falling profit, falling return on capital, falling revenue, a stretched balance sheet.</Line>
             </>}
@@ -502,6 +541,43 @@ const RulesPanel: React.FC<{ policy: TrimPolicy; onChange: (p: TrimPolicy) => vo
 
       {tab === 'sizing' && (
         <div>
+          <Rule
+            name="Portfolio limits"
+            more={<>
+              <Line>
+                Core (Anchor): each <N value={lim.core.floor} step={0.5} onChange={v => limits({ core: { floor: v } })} />–<N value={lim.core.cap} step={0.5} onChange={v => limits({ core: { cap: v } })} />% of the sleeve,
+                and at least <N value={lim.core.sleeveFloor} step={5} max={100} onChange={v => limits({ core: { sleeveFloor: v } })} />% between them.
+              </Line>
+              <Line>
+                Growth (Speculative): each <N value={lim.growth.floor} step={0.5} onChange={v => limits({ growth: { floor: v } })} />–<N value={lim.growth.cap} step={0.5} onChange={v => limits({ growth: { cap: v } })} />%,
+                and at most <N value={lim.growth.sleeveCap} step={5} max={100} onChange={v => limits({ growth: { sleeveCap: v } })} />% between them.
+              </Line>
+              <Line>
+                No single stock past <N value={lim.ceilingPct} step={0.5} onChange={v => limits({ ceilingPct: v })} />%.
+                A sector with no cap of its own: <N value={lim.sectorCapPct ?? 0} step={5} max={100} onChange={v => limits({ sectorCapPct: v > 0 ? v : null })} />% (0 for none).
+                Hold <N value={lim.minPositions} onChange={v => limits({ minPositions: v })} />–<N value={lim.maxPositions} onChange={v => limits({ maxPositions: v })} /> names.
+              </Line>
+              <Line dim>A position's own floor, cap or build target, and a sector's own cap, still win over these. They are set in the framework view below.</Line>
+              <Line>
+                <button
+                  onClick={() => setLim({ ...resetLimits() })}
+                  style={{ fontFamily: mono, fontSize: 11, color: C.dim, background: 'transparent', border: `1px solid ${C.border}`, borderRadius: 4, padding: '2px 8px', cursor: 'pointer' }}
+                >
+                  Back to the defaults
+                </button>
+              </Line>
+            </>}
+          >
+            <Line>About 70% core, 20% growth and the rest in cash; positions of 1–5%, none past 8%, no sector past 25%, 15–25 names. Defaults you can change.</Line>
+          </Rule>
+          <Rule name="Cash reserve">
+            <Line>
+              Keep <N value={lim.cash.minPct} onChange={v => limits({ cash: { minPct: v } })} />–<N value={lim.cash.maxPct} onChange={v => limits({ cash: { maxPct: v } })} />% of sleeve plus cash in cash.
+              Cash on hand: $<N value={lim.cash.balanceCAD ?? 0} step={100} width={90} onChange={v => limits({ cash: { balanceCAD: v, asOf: today() } })} /> CAD
+              {lim.cash.balanceCAD == null ? ' (not entered)' : ` (entered ${lim.cash.asOf ?? '—'})`}.
+              Adds are scaled so that together they leave the reserve intact.
+            </Line>
+          </Rule>
           <Rule
             name="Bands decide trades" on={p.bands.decide} onToggle={() => bands({ decide: !p.bands.decide })}
             more={<>

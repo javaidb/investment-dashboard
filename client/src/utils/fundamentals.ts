@@ -49,6 +49,11 @@ export interface FundamentalsReading {
   failing: string[];
   /** null when neither valuation check could be computed. */
   valuation: 'cheap' | 'fair' | 'stretched' | null;
+  /**
+   * Stretched on at least two independent readings, with none disagreeing.
+   * The bar for acting on price: one borderline multiple is not it.
+   */
+  clearlyRich?: boolean;
   valuationNote?: string;
   /** Signs the business is getting worse, each in words. */
   deteriorating: string[];
@@ -102,17 +107,30 @@ export function readFundamentals(q: QualityResult | null | undefined): Fundament
   const strong = failedIds.length === 0 && passed * 2 >= counted;
 
   // ── price ────────────────────────────────────────────────────────────────
-  const legs = PRICE_CHECKS.map(id => q.checks![id]?.status).filter((s): s is CheckStatus => !!s && s !== 'na');
+  // Each leg has to be able to say something. A negative cash-flow yield or a
+  // negative earnings multiple fails the scorecard's check by arithmetic: that
+  // is "cannot be valued this way", not "expensive", and is left out.
+  const m = q.metrics ?? {};
+  const legs: CheckStatus[] = [];
+  if (m.fcfYield != null || m.evToEbit != null) {
+    if (m.fcfYield != null && m.fcfYield > 0) legs.push(m.fcfYield >= 0.04 ? 'pass' : m.fcfYield >= 0.02 ? 'warn' : 'fail');
+    if (m.evToEbit != null && m.evToEbit > 0) legs.push(m.evToEbit <= 20 ? 'pass' : m.evToEbit <= 30 ? 'warn' : 'fail');
+  } else if (q.checks.valuation && q.checks.valuation.status !== 'na') {
+    legs.push(q.checks.valuation.status);
+  }
+  if (q.checks.reverseDcf && q.checks.reverseDcf.status !== 'na') legs.push(q.checks.reverseDcf.status);
   const valuation: FundamentalsReading['valuation'] = legs.length === 0 ? null
-    : legs.every(s => s === 'pass') ? 'cheap'
+    : legs.every(l => l === 'pass') ? 'cheap'
     // Every leg leans expensive and at least one says so outright
     : legs.includes('fail') && !legs.includes('pass') ? 'stretched'
     : 'fair';
-  const valuationNote = PRICE_CHECKS
+  // Enough to act on: at least two independent readings, and all of them fail
+  const clearlyRich = legs.length >= 2 && legs.every(l => l === 'fail');
+  const valuationNote = legs.length === 0 ? undefined : (PRICE_CHECKS
     .map(id => q.checks![id])
     .filter(c => c && c.status !== 'na' && c.detail)
     .map(c => c!.detail as string)
-    .join('; ') || undefined;
+    .join('; ') || undefined);
 
   // ── getting worse ────────────────────────────────────────────────────────
   const deteriorating: string[] = [];
@@ -150,6 +168,7 @@ export function readFundamentals(q: QualityResult | null | undefined): Fundament
     quality: weak ? 'weak' : strong ? 'strong' : 'adequate',
     failing: failedIds.map(id => CHECK_NAME[id] ?? id),
     valuation,
+    clearlyRich,
     valuationNote,
     deteriorating,
   };

@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useQuery } from 'react-query';
 import axios from 'axios';
-import { POSITION_SEEDS, isFrameworkExcluded } from '../data/portfolio-framework';
+import { POSITION_SEEDS, isFrameworkExcluded, LIMITS } from '../data/portfolio-framework';
 import { SectorOverride } from '../data/framework-overrides';
 import { persistSetting, FRAMEWORK_CHANGED_EVENT } from '../utils/userSettings';
 import { loadFrameworkOverrides, resolveFramework, ResolvedPosition } from '../utils/framework';
@@ -595,10 +595,15 @@ const PositionActionBoard: React.FC<Props> = ({
   const [userTargets, setUserTargets] = useState(loadUserTargets);
   const [policy, setPolicy] = useState<TrimPolicy>(loadPolicy);
   const [showPolicy, setShowPolicy] = useState(false);
+  const [limitsRev, setLimitsRev] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
 
   useEffect(() => {
-    const reload = () => { setOverrides(loadFrameworkOverrides()); setSectorOverrides(loadSectorOverrides()); setUserTargets(loadUserTargets()); };
+    const reload = () => {
+      setOverrides(loadFrameworkOverrides()); setSectorOverrides(loadSectorOverrides()); setUserTargets(loadUserTargets());
+      // The limits are applied in place by `framework.ts`; this makes the board re-read them
+      setLimitsRev(r => r + 1);
+    };
     window.addEventListener(FRAMEWORK_CHANGED_EVENT, reload);
     return () => window.removeEventListener(FRAMEWORK_CHANGED_EVENT, reload);
   }, []);
@@ -841,14 +846,16 @@ const PositionActionBoard: React.FC<Props> = ({
       if (fw) out[sym] = fw;
     }
     return out;
-  }, [overrides]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overrides, limitsRev]);
 
   const board = useMemo(
     () => computePositionActions({
       positions, resolved, sectorOverrides, recentTrims, recentBuys, indicators: enrichedIndicators, policy, market,
+      cash: LIMITS.cash.balanceCAD != null ? { balanceCAD: LIMITS.cash.balanceCAD, minPct: LIMITS.cash.minPct } : null,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [positions, resolved, sectorOverrides, trimsData, enrichedIndicators, policy, market],
+    [positions, resolved, sectorOverrides, trimsData, enrichedIndicators, policy, market, limitsRev],
   );
 
   /**
@@ -1234,6 +1241,26 @@ const PositionActionBoard: React.FC<Props> = ({
         />
       )}
       {showPolicy && <RulesPanel policy={policy} onChange={savePolicy} />}
+
+      {/* Cash against its reserve. Typed in, so it says when — a stale balance is worse than none */}
+      <div style={{ fontFamily: mono, fontSize: 11, color: C.sub, marginBottom: 10 }}>
+        {board.cash ? (() => {
+          const c = board.cash!;
+          const state = c.pct < LIMITS.cash.minPct ? { t: 'under the reserve', color: C.down }
+            : c.pct > LIMITS.cash.maxPct ? { t: 'above the range — more than the reserve calls for', color: C.warn }
+            : { t: 'inside the range', color: C.up };
+          return (
+            <>
+              <b style={{ color: C.text }}>Cash</b> {money(c.balanceCAD)} · <span style={{ color: state.color, fontWeight: 700 }}>{c.pct.toFixed(1)}%</span> of sleeve plus cash,
+              {' '}{state.t} ({LIMITS.cash.minPct}–{LIMITS.cash.maxPct}%). {money(c.freeCAD)} is free above the {LIMITS.cash.minPct}% reserve
+              {c.askedCAD > 0 ? `, against ${money(c.askedCAD)} of adds asked for` : ''}.
+              <span style={{ color: C.dim }}> Entered {LIMITS.cash.asOf ?? 'on an unknown date'} — update it in Rules → Sizing.</span>
+            </>
+          );
+        })() : (
+          <span style={{ color: C.dim }}>Cash balance not entered, so the {LIMITS.cash.minPct}–{LIMITS.cash.maxPct}% reserve cannot be checked and adds are not limited by it. Enter it in Rules → Sizing.</span>
+        )}
+      </div>
 
       {/* The chart pane now holds two charts, so it takes more of the width */}
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 0.58fr) minmax(0, 1.42fr)', gap: 16, alignItems: 'stretch' }}>

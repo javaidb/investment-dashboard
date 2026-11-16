@@ -14,6 +14,7 @@ const STEADY_NOW = {
 };
 const FIRE_NOW = { ladder: { ...DEFAULT_TRIM_POLICY.ladder, fireOn: 'level' as const } };
 import { ResolvedPosition } from './framework';
+import { applyLimits, SECTOR_POLICIES } from '../data/portfolio-framework';
 
 /**
  * These suites describe the engine with bands allowed to decide a trade: over
@@ -23,6 +24,11 @@ import { ResolvedPosition } from './framework';
  * every band rule keeps being tested exactly as it was.
  */
 DEFAULT_TRIM_POLICY.bands.decide = true;
+// Likewise the 25% default for a sector with no cap of its own: these suites
+// park the rest of the sleeve in one made-up sector. Covered in limits.test.ts.
+applyLimits({ sectorCapPct: null });
+// …and the hand-set Tech cap these suites were written against
+SECTOR_POLICIES.Tech.cap = 35;
 
 const anchor = (symbol: string, extra: Partial<ResolvedPosition> = {}): ResolvedPosition => ({
   symbol, sector: 'Tech', role: 'Anchor', floorPct: 8, capPct: 15, ...extra,
