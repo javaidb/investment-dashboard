@@ -476,12 +476,21 @@ app.listen(PORT, async () => {
 
   console.log('⏰ Scheduled automatic cache refresh every hour');
 
-  // Daily Questrade sync after market close (weekdays 6pm local).
+  // Daily Questrade sync after market close (6pm local, every day).
+  // Weekends too: Questrade refresh tokens lapse after ~3 days unused, and
+  // Friday 6pm to Monday 6pm is right at that limit. Weekend runs just find
+  // no new trades but keep the token rotating.
   // No-ops unless a Questrade refresh token has been configured.
-  cron.schedule('0 18 * * 1-5', () => {
+  cron.schedule('0 18 * * *', () => {
     questradeRoutes.runScheduledSync();
   });
-  console.log('⏰ Scheduled daily Questrade sync (weekdays 6pm, when connected)');
+  console.log('⏰ Scheduled daily Questrade sync (6pm every day, when connected)');
+
+  // Also sync once shortly after startup, so a reboot or a long power cut
+  // never leaves trades or the token stale until the next 6pm run. Delayed
+  // so the startup cache preload gets the network first.
+  setTimeout(() => { questradeRoutes.runScheduledSync(); }, 5 * 60 * 1000);
+  console.log('⏰ Questrade sync scheduled 5 minutes after startup (when connected)');
 });
 
 module.exports = app; 
