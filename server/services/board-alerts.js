@@ -20,7 +20,9 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const { computeBoard } = require('./headless-board');
+const os = require('os');
 const { isMarketOpen } = require('../utils/market-hours');
+const { renderPng } = require('./board-card');
 
 const DATA = path.join(__dirname, '../data/cache');
 const LATEST_FILE = path.join(DATA, 'board-latest.json');
@@ -33,6 +35,9 @@ const cfg = () => ({
   kinds: new Set((process.env.BOARD_ALERTS || 'evening,intraday,digest').split(',').map((s) => s.trim()).filter(Boolean)),
   earningsDays: Number(process.env.BOARD_EARNINGS_DAYS ?? 5),
   intradayMinutes: Math.max(5, Number(process.env.BOARD_INTRADAY_MINUTES ?? 15)),
+  images: (process.env.BOARD_IMAGES || 'on') !== 'off',
+  // Tapping an alert opens the board; on your home network unless you use Tailscale
+  link: (process.env.BOARD_LINK ?? `http://${os.hostname()}.local/allocation`).trim(),
 });
 
 const readJson = (f, fallback) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return fallback; } };
@@ -40,12 +45,17 @@ const writeJson = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true })
 const today = (d = new Date()) => d.toLocaleDateString('en-CA');
 
 // ── wording ──────────────────────────────────────────────────────────────────
+// Plain text, because the iOS app does not render Markdown: one line per
+// position, the trade first, so the first lines a lock screen shows are the
+// ones to act on. The detail (reasons, weight, P&L) is in the attached card.
 const VERB = { sell: 'SELL', trim: 'TRIM', add: 'ADD' };
+const DOT = { sell: '🔴', trim: '🟠', add: '🟢' };
 const key = (r) => `${r.symbol}:${r.direction}`;
 const asks = (rows) => (rows || []).filter((r) => r.state === 'ask' && !r.suppressed);
 const near = (rows) => (rows || []).filter((r) => r.state === 'close' && !r.suppressed);
 const money = (v) => `C$${Math.round(v).toLocaleString('en-CA')}`;
 const fmtShares = (n) => (n >= 10 ? Math.round(n).toString() : n >= 1 ? n.toFixed(1).replace(/\.0$/, '') : n.toFixed(3));
+const price = (r) => (r.priceCAD != null ? `@ ${Number(r.priceCAD).toFixed(2)}` : '');
 
 function earningsNote(r, days) {
   const d = r.earningsInDays;
@@ -55,23 +65,26 @@ function earningsNote(r, days) {
     ? `⚠️ Earnings ${when}: buying now is a bet on the report`
     : `Earnings ${when}`;
 }
+const earnShort = (r, days) => { const d = r.earningsInDays; return d != null && d >= 0 && d <= days ? ` ⚠️ER ${d === 0 ? 'today' : `${d}d`}` : ''; };
 
-/** One position, as one or two lines a phone can show. */
+/** The trade on one line: "🟠 TRIM CVX · 3 sh ≈ C$925 @ 302.64". */
+function tradeLine(r, { earningsDays = 5 } = {}) {
+  const qty = r.shares > 0 ? `${fmtShares(r.shares)} sh` : '';
+  const amt = r.amountCAD > 0 ? `≈ ${money(r.amountCAD)}` : '';
+  const what = [qty, amt, price(r)].filter(Boolean).join(' ');
+  return `${DOT[r.direction] || '•'} ${VERB[r.direction] || r.direction.toUpperCase()} ${r.symbol}${what ? ` · ${what}` : ''}${earnShort(r, earningsDays)}`;
+}
+/** A near-trigger row: "🔴 ASTS → sell · RISK 4/7 · WATCH". */
+const watchLine = (r, { earningsDays = 5 } = {}) =>
+  `${DOT[r.direction] || '•'} ${r.symbol} → ${r.direction}${r.tag ? ` · ${r.tag}` : ''}${earnShort(r, earningsDays)}`;
+
+/** One position with its reason, for a single-position alert. */
 function describe(r, { earningsDays = 5, withReason = true } = {}) {
-  const parts = [`${VERB[r.direction] || r.direction.toUpperCase()} ${r.symbol}`];
-  if (r.state === 'ask') {
-    const qty = r.shares > 0 ? `~${fmtShares(r.shares)} sh` : '';
-    const amt = r.amountCAD > 0 ? money(r.amountCAD) : '';
-    if (qty || amt) parts.push([qty, amt && (qty ? `(${amt})` : amt)].filter(Boolean).join(' '));
-  } else {
-    parts.push('close to triggering');
-  }
-  if (r.priceCAD != null) parts.push(`@ C$${Number(r.priceCAD).toFixed(2)}`);
-  if (r.tag) parts.push(r.tag);
-  const lines = [parts.join(' · ')];
-  if (withReason && r.label) lines.push(`  ${r.label.length > 160 ? `${r.label.slice(0, 157)}…` : r.label}`);
+  const lines = [r.state === 'ask' ? tradeLine(r, { earningsDays: -1 }) : watchLine(r, { earningsDays: -1 })];
+  const why = [r.tag, r.label].filter(Boolean).join(' — ');
+  if (withReason && why) lines.push(why.length > 160 ? `${why.slice(0, 157)}…` : why);
   const e = earningsNote(r, earningsDays);
-  if (e) lines.push(`  ${e}`);
+  if (e) lines.push(e);
   return lines.join('\n');
 }
 
@@ -80,28 +93,35 @@ const byUrgency = (a, b) => (ORDER[a.direction] ?? 9) - (ORDER[b.direction] ?? 9
 /** ntfy priority: a sell can wake you, an add never does. */
 const priorityOf = (rows) => (rows.some((r) => r.direction === 'sell') ? 4 : rows.some((r) => r.direction === 'trim') ? 3 : 2);
 const tagsOf = (rows) => (rows.some((r) => r.direction === 'sell') ? 'rotating_light' : rows.some((r) => r.direction === 'trim') ? 'scissors' : 'seedling');
+const lead = (rows) => (rows.length ? DOT[[...rows].sort(byUrgency)[0].direction] || '' : '');
+const stamp = (iso) => new Date(iso || Date.now()).toLocaleString('en-CA', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 // ── messages (pure: snapshot in, message out) ────────────────────────────────
 
 /** What started and stopped asking against the previous logged day. */
 function eveningMessage(snap, prevAskKeys, { earningsDays = 5 } = {}) {
   const now = asks(snap.rows).sort(byUrgency);
+  const close = near(snap.rows).sort(byUrgency);
   const entered = now.filter((r) => !prevAskKeys.has(key(r)));
   const nowKeys = new Set(now.map(key));
   const cleared = [...prevAskKeys].filter((k) => !nowKeys.has(k));
   if (entered.length === 0 && cleared.length === 0) return null;
   const body = [];
-  if (entered.length) body.push(entered.map((r) => describe(r, { earningsDays })).join('\n\n'));
-  if (cleared.length) {
-    body.push(`No longer asking: ${cleared.map((k) => { const [s, d] = k.split(':'); return `${s} (${d})`; }).join(', ')}`);
-  }
+  if (entered.length) body.push(`NEW\n${entered.map((r) => tradeLine(r, { earningsDays })).join('\n')}`);
+  if (cleared.length) body.push(`NO LONGER ASKING\n${cleared.map((k) => { const [s, d] = k.split(':'); return `${s} (${d})`; }).join(', ')}`);
   const still = now.length - entered.length;
   if (still > 0) body.push(`${still} more still asking from before.`);
   return {
-    title: `Board: ${entered.length} new${cleared.length ? `, ${cleared.length} cleared` : ''}`,
+    title: `${lead(entered)} Board: ${entered.length} new${cleared.length ? ` · ${cleared.length} cleared` : ''}`.trim(),
     body: body.join('\n\n'),
     priority: entered.length ? priorityOf(entered) : 2,
     tags: entered.length ? tagsOf(entered) : 'white_check_mark',
+    card: {
+      kicker: 'EVENING BOARD', when: stamp(snap.asOf),
+      title: `${now.length} to act on · ${close.length} close`,
+      act: now, watch: close, newKeys: new Set(entered.map(key)), earningsDays,
+      note: cleared.length ? `No longer asking: ${cleared.map((k) => k.replace(':', ' ')).join(', ')}` : undefined,
+    },
   };
 }
 
@@ -109,10 +129,11 @@ function eveningMessage(snap, prevAskKeys, { earningsDays = 5 } = {}) {
 function intradayMessages(snap, seenKeys, { earningsDays = 5 } = {}) {
   return asks(snap.rows).filter((r) => !seenKeys.has(key(r))).sort(byUrgency).map((r) => ({
     key: key(r),
-    title: `${VERB[r.direction]} now: ${r.symbol}`,
-    body: `${describe(r, { earningsDays })}\n\nTriggered during the session; it was not on last night's board.`,
+    title: `${DOT[r.direction] || ''} ${VERB[r.direction]} now: ${r.symbol}`.trim(),
+    body: `${describe(r, { earningsDays })}\nTriggered during the session; not on last night's board.`,
     priority: priorityOf([r]),
     tags: tagsOf([r]),
+    card: { kicker: 'TRIGGERED DURING THE SESSION', when: stamp(snap.asOf), title: `${VERB[r.direction]} ${r.symbol} now`, act: [r], watch: [], newKeys: new Set([key(r)]), earningsDays },
   }));
 }
 
@@ -120,31 +141,49 @@ function intradayMessages(snap, seenKeys, { earningsDays = 5 } = {}) {
 function digestMessage(snap, { earningsDays = 5 } = {}) {
   const a = asks(snap.rows).sort(byUrgency);
   const n = near(snap.rows).sort(byUrgency);
-  const asOf = new Date(snap.asOf).toLocaleString('en-CA', { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  const card = { kicker: 'MORNING BOARD', when: stamp(snap.asOf), title: `${a.length} to act on · ${n.length} close`, act: a, watch: n, earningsDays,
+    note: `Prices as of the board of ${stamp(snap.asOf)}` };
   if (a.length === 0 && n.length === 0) {
-    return { title: 'Board: nothing to do', body: `Nothing asking and nothing close to a trigger (board of ${asOf})`, priority: 1, tags: 'sunrise' };
+    return { title: 'Board: nothing to do', body: `Nothing asking and nothing close to a trigger (board of ${stamp(snap.asOf)})`, priority: 1, tags: 'sunrise', card };
   }
   const body = [];
-  if (a.length) body.push(`To act on (${a.length}):\n${a.map((r) => describe(r, { earningsDays, withReason: false })).join('\n')}`);
-  if (n.length) body.push(`Close to a trigger (${n.length}):\n${n.map((r) => describe(r, { earningsDays })).join('\n')}`);
-  body.push(`(board of ${asOf})`);
+  if (a.length) body.push(`ACT NOW\n${a.map((r) => tradeLine(r, { earningsDays })).join('\n')}`);
+  if (n.length) body.push(`WATCH\n${n.map((r) => watchLine(r, { earningsDays })).join('\n')}`);
   return {
-    title: `Board: ${a.length} to act on, ${n.length} close`,
+    title: `${lead(a)} ${a.length} to act on · ${n.length} close`.trim(),
     body: body.join('\n\n'),
     priority: a.length ? Math.min(3, priorityOf(a)) : 2,
     tags: 'sunrise',
+    card,
   };
 }
 
 // ── sending ──────────────────────────────────────────────────────────────────
+/**
+ * Everything goes as URL parameters (UTF-8 safe, unlike headers). With a card
+ * the PNG is the request body and ntfy shows it inline; if the picture cannot
+ * be made or sent, the same text goes alone.
+ */
 async function send(msg) {
-  const { url, token } = cfg();
+  const { url, token, images, link } = cfg();
   if (!url || !msg) return false;
-  const headers = { Title: msg.title, Priority: String(msg.priority || 3), Tags: msg.tags || '' };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  // ntfy reads HTTP headers as latin-1; non-ASCII titles go through RFC 2047
-  if (/[^\x20-\x7e]/.test(headers.Title)) headers.Title = `=?UTF-8?B?${Buffer.from(headers.Title).toString('base64')}?=`;
-  await axios.post(url, Buffer.from(msg.body, 'utf8'), { headers, timeout: 15000 });
+  const params = { title: msg.title, message: msg.body, priority: String(msg.priority || 3), tags: msg.tags || '' };
+  if (link) { params.click = link; params.actions = `view, Open board, ${link}`; }
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  if (images && msg.card) {
+    try {
+      const png = renderPng(msg.card);
+      await axios.put(url, png, {
+        params: { ...params, filename: 'board.png' },
+        headers: { ...headers, 'Content-Type': 'image/png' },
+        timeout: 30000, maxBodyLength: Infinity, maxContentLength: Infinity,
+      });
+      return true;
+    } catch (e) {
+      console.warn(`[board] picture not sent (${e.response?.status || ''} ${e.message}); sending text only`);
+    }
+  }
+  await axios.post(url, '', { params, headers, timeout: 15000 });
   return true;
 }
 
@@ -231,5 +270,5 @@ function schedule(cron) {
 module.exports = {
   schedule, runEvening, runIntraday, runDigest, send,
   // pure parts, for tests and previews
-  describe, eveningMessage, intradayMessages, digestMessage,
+  describe, tradeLine, eveningMessage, intradayMessages, digestMessage,
 };

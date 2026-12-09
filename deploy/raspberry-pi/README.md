@@ -162,10 +162,16 @@ change, change it too.
 | Every 15 min, 09:30–16:00 weekdays | Board re-run on the latest prices. Alert the moment a row **starts asking** that was not asking at last night's board; each one once a day. |
 | Weekdays 09:00 | Digest: what is asking, then what is one step from a trigger. |
 
-Each alert gives the action, shares, C$, price, the reason, and a warning when
-the position reports earnings within `BOARD_EARNINGS_DAYS` (an add just before
+Each alert leads with one line per trade, the trade first
+(`🟠 TRIM CVX · 3 sh ≈ C$925 @ 302.64`), so the lines a lock screen shows are
+the ones to act on, and attaches a picture of the board: what to act on with
+shares, C$, price, weight, P&L and the reason, then what is one step from a
+trigger, then the cash the trims free and the adds need. Earnings within
+`BOARD_EARNINGS_DAYS` are flagged (on an add, as a warning: buying just before
 earnings is a bet on the report). SELL alerts are high priority, TRIM normal,
-ADD low.
+ADD low. Tapping an alert opens the board (`BOARD_LINK`, by default this Pi's
+`/allocation` page, which works on your home network). The ntfy iOS app shows
+pictures from version 1.7; set `BOARD_IMAGES=off` for text only.
 
 **Turn alerts on** in `/opt/investment-dashboard/server/.env` (see `env.example`):
 
@@ -185,6 +191,9 @@ curl -s "http://localhost:5000/api/board/preview?kind=digest" | python3 -m json.
 curl -s -X POST "http://localhost:5000/api/board/run?kind=evening&notify=0"             # compute + log, send nothing
 curl -s -X POST "http://localhost:5000/api/board/run?kind=digest"                       # send the digest now
 ```
+
+To see the picture in a browser on your network: `http://dashpi.local/api/board/preview.png?kind=digest`
+(or `kind=evening`, `kind=intraday`).
 
 If `dashpi-board` (the older 18:30 board alert) is also running, you will get
 two evening alerts; turn it off with `sudo systemctl disable --now dashpi-board.timer`.

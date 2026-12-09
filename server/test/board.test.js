@@ -89,51 +89,100 @@ test('the server board matches the engine run directly, and logs like the page',
 
 const row = (o) => ({ state: 'ask', shares: 0, amountCAD: 0, priceCAD: null, label: '', tag: '', earningsInDays: null, suppressed: false, ...o });
 
-test('an alert says how much, at what price and why, and warns on earnings before an add', () => {
-  const add = alerts.describe(row({ symbol: 'AAPL', direction: 'add', shares: 3, amountCAD: 480, priceCAD: 160, tag: 'SUBSCALE', label: 'Under its floor', earningsInDays: 3 }), { earningsDays: 5 });
-  assert.match(add, /^ADD AAPL · ~3 sh \(C\$480\) · @ C\$160\.00 · SUBSCALE/);
-  assert.match(add, /Under its floor/);
-  assert.match(add, /⚠️ Earnings in 3 days: buying now is a bet on the report/);
-  const far = alerts.describe(row({ symbol: 'AAPL', direction: 'add', earningsInDays: 9 }), { earningsDays: 5 });
-  assert.doesNotMatch(far, /Earnings/);
-  const trim = alerts.describe(row({ symbol: 'X', direction: 'trim', shares: 12.4, amountCAD: 1840, earningsInDays: 0 }), { earningsDays: 5 });
-  assert.match(trim, /TRIM X · ~12 sh \(C\$1,840\)/);
-  assert.match(trim, /Earnings today/);
-  assert.doesNotMatch(trim, /bet on the report/);
+test('one line per trade, the trade first; earnings flagged, and spelled out before an add', () => {
+  assert.strictEqual(
+    alerts.tradeLine(row({ symbol: 'CVX', direction: 'trim', shares: 3, amountCAD: 925, priceCAD: 302.64 })),
+    '🟠 TRIM CVX · 3 sh ≈ C$925 @ 302.64');
+  assert.strictEqual(
+    alerts.tradeLine(row({ symbol: 'AAPL', direction: 'add', shares: 3, amountCAD: 480, priceCAD: 160, earningsInDays: 3 }), { earningsDays: 5 }),
+    '🟢 ADD AAPL · 3 sh ≈ C$480 @ 160.00 ⚠️ER 3d');
+  const one = alerts.describe(row({ symbol: 'AAPL', direction: 'add', shares: 3, amountCAD: 480, priceCAD: 160, tag: 'SUBSCALE', label: 'Under its floor', earningsInDays: 3 }), { earningsDays: 5 });
+  assert.deepStrictEqual(one.split('\n'), [
+    '🟢 ADD AAPL · 3 sh ≈ C$480 @ 160.00',
+    'SUBSCALE — Under its floor',
+    '⚠️ Earnings in 3 days: buying now is a bet on the report',
+  ]);
+  assert.doesNotMatch(alerts.describe(row({ symbol: 'A', direction: 'add', earningsInDays: 9 }), { earningsDays: 5 }), /Earnings/);
+  assert.match(alerts.describe(row({ symbol: 'X', direction: 'trim', shares: 12.4, amountCAD: 1840, earningsInDays: 0 })), /Earnings today$/);
 });
 
-test('evening: only what changed, sells loudest', () => {
+test('evening: only what changed, sells loudest, with the whole board on the card', () => {
   const snap = { asOf: new Date().toISOString(), rows: [
     row({ symbol: 'A', direction: 'sell', shares: 10, amountCAD: 900 }),
     row({ symbol: 'B', direction: 'add', shares: 1, amountCAD: 100 }),
     row({ symbol: 'C', direction: 'trim', state: 'close' }),
   ] };
   const m = alerts.eveningMessage(snap, new Set(['B:add', 'D:trim']));
-  assert.strictEqual(m.title, 'Board: 1 new, 1 cleared');
-  assert.match(m.body, /SELL A/);
-  assert.match(m.body, /No longer asking: D \(trim\)/);
+  assert.strictEqual(m.title, '🔴 Board: 1 new · 1 cleared');
+  assert.match(m.body, /^NEW\n🔴 SELL A · 10 sh ≈ C\$900/);
+  assert.match(m.body, /NO LONGER ASKING\nD \(trim\)/);
   assert.match(m.body, /1 more still asking/);
   assert.strictEqual(m.priority, 4);
+  assert.deepStrictEqual(m.card.act.map((r) => r.symbol), ['A', 'B']);
+  assert.deepStrictEqual(m.card.watch.map((r) => r.symbol), ['C']);
+  assert.ok(m.card.newKeys.has('A:sell') && !m.card.newKeys.has('B:add'));
   assert.strictEqual(alerts.eveningMessage(snap, new Set(['A:sell', 'B:add'])), null, 'nothing changed, nothing sent');
 });
 
 test('intraday: one alert per new trigger, never twice', () => {
   const snap = { rows: [row({ symbol: 'A', direction: 'trim', shares: 5, amountCAD: 500 }), row({ symbol: 'B', direction: 'add' })] };
   const first = alerts.intradayMessages(snap, new Set(['B:add']));
-  assert.deepStrictEqual(first.map((m) => m.title), ['TRIM now: A']);
+  assert.deepStrictEqual(first.map((m) => m.title), ['🟠 TRIM now: A']);
   assert.deepStrictEqual(alerts.intradayMessages(snap, new Set(['B:add', 'A:trim'])), []);
 });
 
-test('digest: asks then near ones; a quiet morning still says so', () => {
+test('digest: what to do first, then what is close; a quiet morning still says so', () => {
   const snap = { asOf: new Date().toISOString(), rows: [
-    row({ symbol: 'N', direction: 'add', state: 'close', label: 'nearing EMA200 (-1.2%)', earningsInDays: 2 }),
+    row({ symbol: 'N', direction: 'add', state: 'close', tag: 'RECLAIMING', label: 'nearing EMA200 (-1.2%)', earningsInDays: 2 }),
     row({ symbol: 'T', direction: 'trim', shares: 4, amountCAD: 400 }),
   ] };
   const m = alerts.digestMessage(snap, { earningsDays: 5 });
-  assert.strictEqual(m.title, 'Board: 1 to act on, 1 close');
-  assert.ok(m.body.indexOf('TRIM T') < m.body.indexOf('ADD N'));
-  assert.match(m.body, /nearing EMA200/);
-  assert.match(m.body, /⚠️ Earnings in 2 days/);
+  assert.strictEqual(m.title, '🟠 1 to act on · 1 close');
+  assert.deepStrictEqual(m.body.split('\n'), ['ACT NOW', '🟠 TRIM T · 4 sh ≈ C$400', '', 'WATCH', '🟢 N → add · RECLAIMING ⚠️ER 2d']);
+  assert.strictEqual(m.card.watch[0].label, 'nearing EMA200 (-1.2%)', 'the reason travels on the card');
   const quiet = alerts.digestMessage({ asOf: new Date().toISOString(), rows: [] });
   assert.strictEqual(quiet.priority, 1);
+});
+
+test('the card renders, for a full board and an empty one', () => {
+  const { renderPng } = require('../services/board-card');
+  const isPng = (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const m = alerts.digestMessage({ asOf: new Date().toISOString(), rows: [
+    row({ symbol: 'T', direction: 'trim', shares: 4, amountCAD: 400, priceCAD: 10, currentPct: 7, unrealizedPnLPct: 30, label: 'x'.repeat(300) }),
+    row({ symbol: 'N', direction: 'add', state: 'close', earningsInDays: 0 }),
+  ] });
+  assert.ok(isPng(renderPng(m.card)));
+  assert.ok(isPng(renderPng(alerts.digestMessage({ asOf: new Date().toISOString(), rows: [] }).card)));
+});
+
+test('sending: the picture with the text when it can, the text alone when it cannot', async () => {
+  const got = [];
+  const app = express();
+  let failPut = false;
+  app.put('/t', express.raw({ type: '*/*', limit: '5mb' }), (q, r) => {
+    if (failPut) return r.status(413).end();
+    got.push({ how: 'put', q: q.query, auth: q.headers.authorization, png: q.body.subarray(1, 4).toString() }); r.json({});
+  });
+  app.post('/t', (q, r) => { got.push({ how: 'post', q: q.query }); r.json({}); });
+  const s = await new Promise((res) => { const x = app.listen(0, '127.0.0.1', () => res(x)); });
+  const saved = { ...process.env };
+  Object.assign(process.env, { NTFY_URL: `http://127.0.0.1:${s.address().port}/t`, NTFY_TOKEN: 'tk_x', BOARD_LINK: 'http://dashpi.local/allocation' });
+  try {
+    const m = alerts.digestMessage({ asOf: new Date().toISOString(), rows: [row({ symbol: 'T', direction: 'trim', shares: 4, amountCAD: 400 })] });
+    await alerts.send(m);
+    assert.strictEqual(got[0].how, 'put');
+    assert.strictEqual(got[0].png, 'PNG');
+    assert.strictEqual(got[0].q.title, '🟠 1 to act on · 0 close');
+    assert.strictEqual(got[0].q.filename, 'board.png');
+    assert.strictEqual(got[0].q.click, 'http://dashpi.local/allocation');
+    assert.match(got[0].q.message, /TRIM T/);
+    assert.strictEqual(got[0].auth, 'Bearer tk_x');
+    failPut = true;
+    await alerts.send(m);
+    assert.strictEqual(got[1].how, 'post');
+    assert.match(got[1].q.message, /TRIM T/);
+  } finally {
+    s.close();
+    for (const k of ['NTFY_URL', 'NTFY_TOKEN', 'BOARD_LINK']) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
 });

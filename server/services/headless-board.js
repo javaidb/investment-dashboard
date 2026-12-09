@@ -80,7 +80,7 @@ async function computeBoard({ base, portfolioId = 'master-portfolio', log = fals
   base = base || `http://127.0.0.1:${process.env.PORT || 5000}`;
   const get = (u, params) => axios.get(base + u, { params, timeout: 180000 }).then((r) => r.data);
   const post = (u, body) => axios.post(base + u, body, { timeout: 300000 }).then((r) => r.data);
-  const soft = (p) => p.catch((e) => { console.warn(`[board] optional input failed: ${e.message}`); return null; });
+  const soft = (p, what) => p.catch((e) => { console.warn(`[board] optional input ${what || ''} failed: ${e.message}`); return null; });
   const E = loadEngine();
 
   // Settings, the way syncSettingsFromServer hydrates the browser
@@ -103,14 +103,14 @@ async function computeBoard({ base, portfolioId = 'master-portfolio', log = fals
 
   // Stretch indicators — Allocation.tsx fetchSubsectorData / fetchMomentumData
   const indicators = {};
-  const cache = await soft(get('/api/portfolio/cache/data'));
+  const cache = await soft(get('/api/portfolio/cache/data'), 'portfolio cache');
   const subsectorSymbols = Object.entries(cache?.cache || {})
     .filter(([, e]) => (Array.isArray(e?.subsector) ? e.subsector.length > 0 : !!e?.subsector))
     .map(([s]) => s);
   if (subsectorSymbols.length) {
     const recs = await soft(post('/api/rebalancing-recommendations/all-active', {
       holdings: subsectorSymbols.map((symbol) => ({ symbol, currentInvestment: 0, unrealizedPnL: 0, realizedPnL: 0 })),
-    }));
+    }), 'indicators (rebalancing-recommendations)');
     for (const rec of recs?.recommendations || []) {
       if (!rec.indicators) continue;
       indicators[rec.symbol] = {
@@ -137,16 +137,16 @@ async function computeBoard({ base, portfolioId = 'master-portfolio', log = fals
     .map((s) => [s, E.framework.resolveFramework(s, overrides)?.sector]).filter(([, v]) => v));
 
   const [trimsData, regime, emaData, insiderData, qualityData, fibData, corrData, earningsData, analystData] = await Promise.all([
-    soft(get(`/api/pnl/recent-trims/${portfolioId}`, { days: lookbackDays, buyDays: 1825 })),
-    soft(get('/api/market/regime')),
-    emaSymbols.length ? soft(post('/api/pnl/ema-batch', { symbols: emaSymbols, types, risk: riskParams })) : null,
-    emaSymbols.length ? soft(post('/api/analyst/insider/batch', { symbols: emaSymbols })) : null,
-    emaSymbols.length ? soft(post('/api/quality/batch', { symbols: emaSymbols, sectors: sectorsForQuality })) : null,
-    emaSymbols.length ? soft(get('/api/fibonacci/batch', { symbols: emaSymbols.join(','), period: '6m' })) : null,
-    emaSymbols.length > 1 ? soft(post('/api/pnl/correlation', { symbols: emaSymbols, types })) : null,
-    soft(get('/api/earnings/upcoming')),
+    soft(get(`/api/pnl/recent-trims/${portfolioId}`, { days: lookbackDays, buyDays: 1825 }), 'recent trades'),
+    soft(get('/api/market/regime'), 'market regime'),
+    emaSymbols.length ? soft(post('/api/pnl/ema-batch', { symbols: emaSymbols, types, risk: riskParams }), 'EMAs') : null,
+    emaSymbols.length ? soft(post('/api/analyst/insider/batch', { symbols: emaSymbols }), 'insiders') : null,
+    emaSymbols.length ? soft(post('/api/quality/batch', { symbols: emaSymbols, sectors: sectorsForQuality }), 'quality') : null,
+    emaSymbols.length ? soft(get('/api/fibonacci/batch', { symbols: emaSymbols.join(','), period: '6m' }), 'Fibonacci') : null,
+    emaSymbols.length > 1 ? soft(post('/api/pnl/correlation', { symbols: emaSymbols, types }), 'correlations') : null,
+    soft(get('/api/earnings/upcoming'), 'earnings'),
     policy.riskTrim.analystTargets && emaSymbols.length
-      ? soft(post('/api/analyst/price-targets/batch', { symbols: emaSymbols })) : null,
+      ? soft(post('/api/analyst/price-targets/batch', { symbols: emaSymbols }), 'analyst targets') : null,
   ]);
   if (!emaData?.bySymbol) return null;
   const market = regime?.success && regime.market ? regime.market : null;
