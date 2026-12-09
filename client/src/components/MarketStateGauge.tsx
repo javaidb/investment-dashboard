@@ -20,6 +20,8 @@ export interface MarketState {
   daysBelow50?: number;
   /** Share of the eleven sector funds above their own 50-day. */
   breadthPct?: number | null;
+  /** Latest VIX close. */
+  vix?: number | null;
   vixRecentHigh?: number | null;
   /** The same scale, read off the sector funds of what you actually hold. */
   yours?: {
@@ -49,6 +51,95 @@ const toneOf = (score: number | null | undefined) => (score == null ? '#4a5568'
   : score > -50 ? '#fca5a5' : '#ef4444');
 
 const toPos = (score: number) => Math.max(0, Math.min(100, (score + 100) / 2));
+
+// ── VIX ─────────────────────────────────────────────────────────────────────
+// Its own line, on the VIX's own numbers (10 to 50, low on the left), banded:
+// under 16 calm, 16–20 normal, 20–30 elevated, 30–40 fear, 40+ panic.
+const VIX_MIN = 10;
+const VIX_MAX = 50;
+const VIX_BANDS: { upTo: number; color: string; label: string }[] = [
+  { upTo: 16, color: '#22c55e', label: 'Calm' },
+  { upTo: 20, color: '#a3e635', label: 'Normal' },
+  { upTo: 30, color: '#eab308', label: 'Elevated' },
+  { upTo: 40, color: '#ef4444', label: 'Fear' },
+  { upTo: Infinity, color: '#b91c1c', label: 'Panic' },
+];
+const vixBand = (v: number) => VIX_BANDS.find(b => v < b.upTo)!;
+// Piecewise: each band gets an equal fifth of the line, so the narrow calm and
+// normal bands stay readable next to the wide fear ones.
+const VIX_EDGES = [VIX_MIN, 16, 20, 30, 40, VIX_MAX];
+const vixPos = (v: number) => {
+  const x = Math.max(VIX_MIN, Math.min(VIX_MAX, v));
+  const i = VIX_EDGES.findIndex((_, k) => k < VIX_EDGES.length - 1 && x < VIX_EDGES[k + 1]);
+  const seg = i < 0 ? VIX_EDGES.length - 2 : i; // x === VIX_MAX
+  const [lo, hi] = [VIX_EDGES[seg], VIX_EDGES[seg + 1]];
+  return ((seg + (x - lo) / (hi - lo)) / (VIX_EDGES.length - 1)) * 100;
+};
+const VIX_TICKS = [16, 20, 30, 40];
+
+const VixGauge: React.FC<{ vix: number; recentHigh: number | null | undefined }> = ({ vix, recentHigh }) => {
+  const band = vixBand(vix);
+  // Hard stops, so each band reads as its own zone rather than a blend
+  let prev = VIX_MIN;
+  const stops = VIX_BANDS.map(b => {
+    const from = vixPos(prev), to = vixPos(Math.min(b.upTo, VIX_MAX));
+    prev = Math.min(b.upTo, VIX_MAX);
+    return `${b.color} ${from}%, ${b.color} ${to}%`;
+  }).join(', ');
+  const showHigh = recentHigh != null && recentHigh - vix >= 0.5;
+
+  return (
+    <div
+      title={`VIX ${vix.toFixed(1)}: ${band.label.toLowerCase()}.`
+        + (recentHigh != null ? ` Ten-day high ${recentHigh.toFixed(1)}.` : '')
+        + ' Bands: under 16 calm, 16–20 normal, 20–30 elevated, 30–40 fear, 40+ panic.'}
+      style={{ marginTop: 12 }}
+    >
+      <div style={{
+        display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
+        fontFamily: mono, fontSize: 11, fontWeight: 700, letterSpacing: '0.14em',
+        color: '#4a5568', textTransform: 'uppercase', marginBottom: 10,
+      }}>
+        <span>VIX</span>
+        <span style={{ letterSpacing: '0.08em', color: band.color, whiteSpace: 'nowrap' }}>
+          {vix.toFixed(1)} · {band.label}
+        </span>
+      </div>
+      <div style={{ position: 'relative', height: 12 }}>
+        <div style={{
+          position: 'absolute', left: 0, right: 0, top: 5, height: 2, borderRadius: 1,
+          background: `linear-gradient(to right, ${stops})`, opacity: 0.6,
+        }} />
+        {VIX_TICKS.map(t => (
+          <div key={t} style={{ position: 'absolute', left: `${vixPos(t)}%`, top: 3, width: 1, height: 6, background: '#334155' }} />
+        ))}
+        {/* ten-day high: a ring, like "your sectors" above */}
+        {showHigh && (
+          <div style={{
+            position: 'absolute', top: 2, left: `calc(${vixPos(recentHigh!)}% - 4px)`,
+            width: 8, height: 8, borderRadius: '50%', boxSizing: 'border-box',
+            background: '#10141c', border: `1.5px solid ${vixBand(recentHigh!).color}`,
+          }} />
+        )}
+        <div style={{
+          position: 'absolute', top: 1, left: `calc(${vixPos(vix)}% - 5px)`,
+          width: 10, height: 10, borderRadius: '50%', boxSizing: 'border-box',
+          background: band.color, border: '2px solid #10141c', transition: 'left 0.3s',
+        }} />
+      </div>
+      <div style={{ position: 'relative', height: 12, marginTop: 4, fontFamily: mono, fontSize: 9, color: '#4a5568' }}>
+        {VIX_TICKS.map(t => (
+          <span key={t} style={{ position: 'absolute', left: `${vixPos(t)}%`, transform: 'translateX(-50%)' }}>{t}</span>
+        ))}
+      </div>
+      {showHigh && (
+        <div style={{ marginTop: 4, fontFamily: mono, fontSize: 10, letterSpacing: '0.04em', color: '#94a3b8', whiteSpace: 'nowrap' }}>
+          <span style={{ color: vixBand(recentHigh!).color }}>○</span> ten-day high · {recentHigh!.toFixed(1)}
+        </div>
+      )}
+    </div>
+  );
+};
 const signed = (v: number, d = 1) => `${v >= 0 ? '+' : ''}${v.toFixed(d)}%`;
 
 /**
@@ -136,6 +227,7 @@ const MarketStateGauge: React.FC = () => {
           <span><span style={{ color: toneOf(yours.score) }}>○</span> your sectors · <span style={{ color: toneOf(yours.score) }}>{yours.label.toLowerCase()}</span></span>
         </div>
       )}
+      {market?.vix != null && <VixGauge vix={market.vix} recentHigh={market.vixRecentHigh} />}
     </div>
   );
 };
