@@ -28,7 +28,7 @@ const router = express.Router();
 let regimeCache = null;
 let regimeCacheTime = 0;
 const REGIME_TTL = 60 * 60 * 1000;
-const REGIME_VERSION = 5; // bump to bust stale cache on deploy
+const REGIME_VERSION = 6; // bump to bust stale cache on deploy
 let regimeCacheVersion = 0;
 
 function sma(prices, period) {
@@ -236,6 +236,7 @@ router.get('/regime', async (req, res) => {
       vs200Pct: spyState?.vs200Pct ?? null,
       daysBelow50: spyState?.daysBelow50 ?? 0,
       breadthPct,
+      vix,
       vixRecentHigh,
       components: {
         trend: spyState?.trend ?? null, short: spyState?.short ?? null,
