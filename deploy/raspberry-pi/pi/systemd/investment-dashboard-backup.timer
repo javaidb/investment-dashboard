@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly investment dashboard data backup
+
+[Timer]
+# After the 18:00 Questrade sync and evening cache writes
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
