@@ -21,9 +21,28 @@
 export type CheckStatus = 'pass' | 'warn' | 'fail' | 'na';
 
 /** One symbol's entry in `POST /api/quality/batch` — only what is read here. */
+/** The 100-point investment score, as `server/utils/quality-score.js` returns it. */
+export interface Score100 {
+  /** Points earned, out of the points that could be scored. */
+  earned: number;
+  available: number;
+  /** That share, on a 0–100 scale. */
+  scaled: number | null;
+  /** null when too little could be scored to band. */
+  band: string | null;
+  bandNote: string | null;
+  parts: { key: string; label: string; max: number; earned: number; available: number }[];
+  items: { part: string; id: string; label: string; max: number; points: number | null; basis: string }[];
+  unscored: { label: string; max: number; reason: string }[];
+  concerns: string[];
+  historyYears: number;
+  source: string | null;
+}
+
 export interface QualityResult {
   excluded?: string;
   error?: string;
+  score100?: Score100;
   checks?: Record<string, { status: CheckStatus; value?: string | null; detail?: string | null; countsTowardScore?: boolean }>;
   metrics?: {
     /** Newest year first. */
@@ -57,6 +76,8 @@ export interface FundamentalsReading {
   valuationNote?: string;
   /** Signs the business is getting worse, each in words. */
   deteriorating: string[];
+  /** The 100-point score, when the server sent one. */
+  score?: Score100;
 }
 
 /** The checks that are about price. Everything else scored is about the business. */
@@ -171,12 +192,21 @@ export function readFundamentals(q: QualityResult | null | undefined): Fundament
     clearlyRich,
     valuationNote,
     deteriorating,
+    score: q.score100,
   };
+}
+
+/** The score in a sentence: the number, what it rests on, and what it leaves out. */
+export function scoreNote(s: Score100): string {
+  return `${s.scaled ?? '—'} of 100${s.band ? ` — ${s.band}` : ''}, from ${s.earned} of the ${s.available} points that could be scored`
+    + (s.unscored.length ? `; ${100 - s.available} points have no data behind them` : '')
+    + (s.bandNote ? ` (${s.bandNote})` : '')
+    + (s.concerns.length ? `. Concerns: ${s.concerns.join('; ')}` : '');
 }
 
 /** One line for a row: what the scorecard says, and why. */
 export function fundamentalsNote(f: FundamentalsReading): string {
-  return `${f.quality} — ${f.passed} of ${f.counted} checks on the business pass`
+  return (f.score ? `Score ${scoreNote(f.score)}. ` : '') + `${f.quality} — ${f.passed} of ${f.counted} checks on the business pass`
     + (f.failing.length ? `; fails ${f.failing.join(', ')}` : '')
     + (f.valuation ? `. Price: ${f.valuation}${f.valuationNote ? ` (${f.valuationNote})` : ''}` : '')
     + (f.deteriorating.length ? `. Getting worse: ${f.deteriorating.join('; ')}` : '');
