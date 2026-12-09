@@ -39,6 +39,13 @@ const TS_FIELD_MAP = {
   cash: 'annualCashAndCashEquivalents',
   shortTermInvestments: 'annualOtherShortTermInvestments',
   totalAssets: 'annualTotalAssets',
+  // Read by the 100-point score: growth, liquidity and dilution
+  revenue: 'annualTotalRevenue',
+  grossProfit: 'annualGrossProfit',
+  currentAssets: 'annualCurrentAssets',
+  currentLiabilities: 'annualCurrentLiabilities',
+  dilutedShares: 'annualDilutedAverageShares',
+  sbc: 'annualStockBasedCompensation',
 };
 
 const TS_TYPES = Object.values(TS_FIELD_MAP);
