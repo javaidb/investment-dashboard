@@ -23,6 +23,9 @@
  *   Maximums belong on risk, and on attention.
  */
 
+// Personal: which positions you hold and what you intend for each. Gitignored.
+import { POSITION_SEEDS, FRAMEWORK_EXCLUDED_SYMBOLS } from './position-seeds';
+
 export type PositionRole = 'Anchor' | 'Speculative';
 
 /** `undefined` means unconstrained on that side — must stay distinct from 0. */
@@ -160,13 +163,15 @@ export let TOTAL_POSITION_CAP = DEFAULT_LIMITS.maxPositions;
  *
  * Crypto coins are still held and still counted in portfolio totals elsewhere —
  * they are simply not being managed against the tier framework right now.
- * Nothing is deleted: the seed entries below stay intact, so reversing this is
- * a matter of emptying the set and dropping the `type === 'c'` clause.
+ * Nothing is deleted: the seed entries stay intact, so reversing this is a
+ * matter of emptying the set and dropping the `type === 'c'` clause.
  *
- * Crypto-proxy EQUITIES ([redacted], [redacted]) are deliberately not excluded — they trade
- * on the same terms as any other stock, so the framework still applies to them.
+ * Crypto-proxy EQUITIES are deliberately not excluded — they trade on the same
+ * terms as any other stock, so the framework still applies to them.
+ *
+ * The set itself lives in the gitignored position-seeds.ts.
  */
-export const FRAMEWORK_EXCLUDED_SYMBOLS = new Set<string>([]);
+export { FRAMEWORK_EXCLUDED_SYMBOLS };
 
 export function isFrameworkExcluded(symbol: string, type?: string): boolean {
   return type === 'c' || FRAMEWORK_EXCLUDED_SYMBOLS.has(symbol);
@@ -184,10 +189,9 @@ export const ROLE_ICONS: Record<PositionRole, string> = {
  * than asserted: no `fail` on balanceSheet or fcfConversion, and a pass rate of
  * at least 50% across the scored checks in /api/quality/batch.
  *
- * It generated the Anchor assignments in POSITION_SEEDS below and was applied to
- * incumbents too — which is why [redacted] and [redacted] are no longer Anchors. Evaluating
- * it live against the quality endpoint is a later phase; recorded here so the
- * provenance of those assignments is not lost.
+ * It generated the Anchor assignments in POSITION_SEEDS and was applied to
+ * incumbents too. Evaluating it live against the quality endpoint is a later
+ * phase; recorded here so the provenance of those assignments is not lost.
  */
 export const ANCHOR_GATE = {
   mustNotFail: ['balanceSheet', 'fcfConversion'] as const,
@@ -219,7 +223,7 @@ export const SECTOR_POLICIES: Record<string, SectorPolicy> = {
   'Financial Services': { cap: 6 },
   'Cryptocurrency':     { cap: 4 },
   'Materials':          { note: 'no cap set — only exiting positions remain' },
-  'Commodities':        { note: 'no cap set — [redacted] arrived here without a policy' },
+  'Commodities':        { note: 'no cap set' },
 };
 
 export const SECTOR_ORDER = [
@@ -230,15 +234,13 @@ export const SECTOR_ORDER = [
 
 /**
  * Seed roles. No per-position bands here — those come from the tier, so a
- * symbol can no longer contradict its own role (the old file had [redacted] at 5–7%
- * inside an 8–12% Anchor tier, and the resolver silently discarded it anyway).
+ * symbol can no longer contradict its own role (per-position bands inside a
+ * tier were silently discarded by the resolver anyway).
  *
  * `role: undefined` + a `reviewBy` date means the review queue.
  *
- * Regenerated from the live override record: 34 of the previous 43 roles had
- * been overridden, so the old file described a portfolio that no longer existed.
- * Five stale overrides for unheld positions were dropped ([redacted], [redacted], [redacted],
- * [redacted], [redacted]) and two duplicate tickers merged ([redacted]→[redacted], [redacted]→[redacted]).
+ * The seeds themselves are personal and live in the gitignored
+ * position-seeds.ts; copy position-seeds.example.ts to start one.
  */
 export interface SeedExitCondition {
   type: 'now' | 'pnl' | 'custom';
@@ -265,8 +267,7 @@ export interface PositionSeed {
   excludeFromSleeve?: boolean;
 }
 
-export const POSITION_SEEDS: Record<string, PositionSeed> = {
-};
+export { POSITION_SEEDS };
 
 /**
  * How many Anchors the sleeve floor and the position cap jointly require.

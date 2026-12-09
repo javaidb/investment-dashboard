@@ -60,6 +60,15 @@ cd ..
    CRYPTO_REFRESH_INTERVAL=2
    ```
 
+3. Create the personal client data files from their templates. They are
+   gitignored, and the client build fails without them:
+   ```bash
+   cd client/src/data
+   copy tfsa-personal.example.ts tfsa-personal.ts
+   copy rrsp-personal.example.ts rrsp-personal.ts
+   copy position-seeds.example.ts position-seeds.ts
+   ```
+
 ### 3. Get API Keys
 
 #### Alpha Vantage (Stocks)

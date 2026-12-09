@@ -14,7 +14,7 @@
  *   2. Windows-only code — absolute drive paths, backslash path literals,
  *      PowerShell/taskkill/netstat calls in server code.
  *   3. Private state — .env and its keys, portfolio caches, Questrade tokens,
- *      personal settings, personal TFSA/RRSP data, uploaded CSVs.
+ *      personal settings, personal TFSA/RRSP data, position seeds, uploaded CSVs.
  *
  * Exit code 1 if anything would break the Pi build or lose data; warnings
  * alone exit 0.
@@ -115,6 +115,7 @@ const should = (p, why) => { if (!fs.existsSync(path.join(ROOT, p))) warnings.pu
 must('server/.env', 'API keys; the server cannot fetch prices without it');
 must('client/src/data/tfsa-personal.ts', 'imported by the client; the build fails without it');
 must('client/src/data/rrsp-personal.ts', 'imported by the client; the build fails without it');
+must('client/src/data/position-seeds.ts', 'imported by the client; the build fails without it');
 should('server/data/cache/portfolios.json', 'processed portfolios/trades (else re-upload CSVs)');
 should('server/data/cache/pnl-cache.json', 'daily P&L history (else recalculated from scratch)');
 should('server/data/cache/historical', 'per-symbol price history (else refetched, slow)');

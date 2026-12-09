@@ -96,6 +96,7 @@ portfolio-temp.json
 # Personal financial data (use *.example.ts as template)
 client/src/data/tfsa-personal.ts
 client/src/data/rrsp-personal.ts
+client/src/data/position-seeds.ts
 
 # Personal recurring contributions (use recurring-investments.example.json as template)
 server/data/recurring-investments.json
