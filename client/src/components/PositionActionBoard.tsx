@@ -662,7 +662,7 @@ const PositionActionBoard: React.FC<Props> = ({
    * symbols against an endpoint that walks each one's full price history, so it
    * must not run for the majority of visits that never open the column.
    */
-  const { data: watchlistData } = useQuery(
+  const { data: watchlistData, isLoading: watchlistLoading, isError: watchlistError } = useQuery(
     'watchlist-data',
     async () => (await axios.get('/api/watchlist')).data as
       { active: string[]; inactive: string[]; custom: string[] },
@@ -680,7 +680,7 @@ const PositionActionBoard: React.FC<Props> = ({
    * once the column is asked for. It also supplies a sector for names the
    * framework has never classified, which the score needs.
    */
-  const { data: sectorUniverse } = useQuery(
+  const { data: sectorUniverse, isLoading: sectorUniverseLoading } = useQuery(
     'market-sector-universe',
     async () => (await axios.get('/api/market/sectors')).data as
       { symbols?: Record<string, { sector?: string; name?: string }>; etfs?: Record<string, unknown> },
@@ -710,11 +710,15 @@ const PositionActionBoard: React.FC<Props> = ({
   // The Enter column only scans it once asked to
   const entrySymbols = useMemo(() => (showEntry ? universeSymbols : []), [showEntry, universeSymbols]);
 
-  const { data: entryEmaData } = useQuery(
+  const { data: entryEmaData, isLoading: entryEmaLoading, isError: entryEmaError } = useQuery(
     ['ema-batch-entry', entrySymbols.join(',')],
     async () => (await axios.post('/api/pnl/ema-batch', { symbols: entrySymbols, types: {} })).data,
     { enabled: showEntry && entrySymbols.length > 0, staleTime: 30 * 60 * 1000, retry: 1 },
   );
+  // "Nothing qualifies today" and "still fetching" must read differently —
+  // an empty result is an answer, not a scan that never finishes.
+  const entryScanning = showEntry && (watchlistLoading || sectorUniverseLoading || entryEmaLoading);
+  const entryFailed = showEntry && (watchlistError || entryEmaError);
 
   // Insiders, Fibonacci zones and correlations: context and sizing, never
   // triggers, so the board renders without them and fills them in on arrival.
@@ -727,7 +731,10 @@ const PositionActionBoard: React.FC<Props> = ({
   // a first visit fetches statements, so the board does not wait for it.
   const { data: qualityData } = useQuery(
     ['board-quality', emaSymbols.join(',')],
-    () => axios.post('/api/quality/batch', { symbols: emaSymbols }).then(r => r.data),
+    () => axios.post('/api/quality/batch', {
+      symbols: emaSymbols,
+      sectors: Object.fromEntries(emaSymbols.map(s => [s, resolveFramework(s, loadFrameworkOverrides())?.sector]).filter(([, v]) => v)),
+    }).then(r => r.data),
     { enabled: emaSymbols.length > 0, staleTime: 6 * 60 * 60_000, retry: 1 },
   );
   const { data: fibData } = useQuery(
@@ -1201,7 +1208,11 @@ const PositionActionBoard: React.FC<Props> = ({
               borderRadius: 3, padding: '3px 7px', cursor: 'pointer',
             }}
           >
-            ENTER{showEntry ? (entries.length > 0 ? ` · ${entries.length} of ${entrySymbols.length}` : entrySymbols.length > 0 ? ' · scanning…' : '') : ''}
+            ENTER{!showEntry ? ''
+              : entryScanning ? ' · scanning…'
+              : entryFailed ? ' · scan failed'
+              : entries.length > 0 ? ` · ${entries.length} of ${entrySymbols.length}`
+              : ` · none of ${entrySymbols.length} qualify`}
           </button>
           <button
             onClick={openAudit}
