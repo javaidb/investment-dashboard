@@ -1,0 +1,29 @@
+[Unit]
+Description=Investment dashboard API server (Express, port 5000)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__/server
+# graceful-exit.js turns SIGTERM into process.exit() so the caches' 'exit'
+# handlers flush pending writes on stop/reboot.
+ExecStart=/usr/bin/env node -r __APP_DIR__/deploy/raspberry-pi/pi/graceful-exit.js index.js
+# Market-hours logic and the hourly/18:00 crons read local time as US/Eastern.
+Environment=TZ=__TZ__
+# Deliberately NOT "production": in production mode the server rewrites some
+# internal calls to https://yourdomain.com and pins CORS to it. nginx serves the
+# built client instead, so development mode here only affects error verbosity.
+# (systemd env wins over server/.env - dotenv never overrides existing vars.)
+Environment=NODE_ENV=development
+Environment=PORT=5000
+Environment=NODE_OPTIONS=--max-old-space-size=2048
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
