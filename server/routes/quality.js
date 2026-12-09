@@ -15,6 +15,9 @@ const { fetchQuoteSummary, fetchYahooChart, fetchFundamentalsTimeseries } = requ
 const { getSuffix } = require('../utils/canadian-listings');
 const historicalDataCache = require('../historical-cache');
 const { KNOWN_CRYPTOS } = require('./rebalancing-recommendations');
+const { scoreCompany } = require('../utils/quality-score');
+const secFacts = require('../utils/sec-facts');
+const { getSeries: getBenchSeries } = require('../utils/market-data');
 const {
   TS_TYPES,
   extractFundamentals,
@@ -70,8 +73,13 @@ function saveQualityCache() {
 
 loadQualityCache();
 
+// Bumped when the fetched fields change, so older entries are fetched again
+// rather than scored on lines they never had.
+const CACHE_SCHEMA = 2;
+
 function cacheEntryUsable(entry) {
   if (!entry) return false;
+  if (!entry.skipped && !entry.excluded && entry.v !== CACHE_SCHEMA) return false;
   const age = Date.now() - entry.fetchedAt;
   if (entry.skipped) return age < (entry.transient ? TRANSIENT_RETRY_TTL : DATA_TTL);
   return age < DATA_TTL;
@@ -107,7 +115,7 @@ async function getQualityFundamentals(symbol) {
       console.warn(`⚠️ Fundamentals timeseries failed for ${symbol}: ${e.message}`);
     }
     const data = extractFundamentals(qs, ts);
-    qualityCache[symbol] = { fetchedAt: Date.now(), data };
+    qualityCache[symbol] = { fetchedAt: Date.now(), v: CACHE_SCHEMA, data };
     return { data };
   } catch (error) {
     const status = error.response?.status;
@@ -196,7 +204,7 @@ async function pLimit(tasks, concurrency = 3) {
   return results;
 }
 
-async function scoreSymbol(symbol, weight, assessments) {
+async function scoreSymbol(symbol, weight, assessments, sector) {
   const upper = symbol.toUpperCase();
   const base = upper.replace(/\.(TO|V|CN)$/, '');
   if (KNOWN_CRYPTOS.has(base) || upper.includes('-USD')) {
@@ -277,6 +285,30 @@ async function scoreSymbol(symbol, weight, assessments) {
 
   const { checks, score } = buildChecks({ metrics, qualitative, positionWeight: weight ?? null });
 
+  // ── the 100-point score ────────────────────────────────────────────────
+  // A longer history from SEC filings where it is configured and the company
+  // files there; otherwise the same four-odd years the checks above used.
+  let scoreYears = years;
+  let source = 'Yahoo annual statements';
+  const filed = await secFacts.getAnnual(yahooSymbol);
+  if (filed && filed.years.length > years.length) {
+    scoreYears = filed.years;
+    source = 'SEC filings';
+  }
+  // Twelve months against the index, in points. Each in its own currency: a
+  // return is a ratio, so the listing currency drops out of the stock's side.
+  let relStrengthPts = null;
+  const yearAgoIso = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const ownBase = priceHistory?.find(p => p.date >= yearAgoIso);
+  const spy = getBenchSeries('SPY');
+  const spyBase = spy.find(p => p.d >= yearAgoIso);
+  if (ownBase && spyBase && current.price != null && ownBase.close > 0 && spyBase.c > 0 && priceHistory[0].date <= yearAgoIso) {
+    relStrengthPts = ((current.price / ownBase.close) - (spy[spy.length - 1].c / spyBase.c)) * 100;
+  }
+  const score100 = scoreCompany({
+    years: scoreYears, current, checks, metrics, qualitative, relStrengthPts, sector: sector ?? null, source,
+  });
+
   return {
     symbol,
     name: current.shortName,
@@ -305,6 +337,7 @@ async function scoreSymbol(symbol, weight, assessments) {
       growth: { revenue: current.revenueGrowth ?? null, earnings: current.earningsGrowth ?? null },
     },
     checks,
+    score100,
     qualitative: qualitative ? {
       items: qualitative.items || {},
       bearCase: qualitative.bearCase || null,
@@ -317,7 +350,9 @@ async function scoreSymbol(symbol, weight, assessments) {
 
 // POST /api/quality/batch  { symbols: string[], weights?: { [symbol]: number } }
 router.post('/batch', async (req, res) => {
-  const { symbols, weights = {} } = req.body || {};
+  // `sectors` is optional: it lets the score leave out measures that do not
+  // describe a bank, an insurer or a REIT
+  const { symbols, weights = {}, sectors = {} } = req.body || {};
   if (!Array.isArray(symbols) || symbols.length === 0) {
     return res.status(400).json({ success: false, error: 'symbols array required' });
   }
@@ -327,7 +362,7 @@ router.post('/batch', async (req, res) => {
 
   const tasks = unique.map(symbol => async () => {
     try {
-      return await scoreSymbol(symbol, weights[symbol], assessments);
+      return await scoreSymbol(symbol, weights[symbol], assessments, sectors[symbol]);
     } catch (error) {
       console.warn(`⚠️ Quality scoring failed for ${symbol}: ${error.message}`);
       return { symbol, error: error.message };
@@ -341,7 +376,7 @@ router.post('/batch', async (req, res) => {
   for (const r of scored) {
     if (r?.symbol) results[r.symbol] = r;
   }
-  res.json({ success: true, results });
+  res.json({ success: true, results, longHistory: secFacts.configured() ? 'SEC filings' : null });
 });
 
 module.exports = router;
