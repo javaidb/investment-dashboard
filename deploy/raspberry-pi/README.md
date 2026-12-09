@@ -109,18 +109,44 @@ so give it a few minutes.
   If the token was consumed in the gap, re-authorise in the Admin panel on the Pi.
 - From now on the Pi is the source of truth for data. Upload new CSVs there.
 
-### 4. Upgrading code later
+### 4. Upgrading code later (from git)
 
-On Windows: commit, then `.\deploy\raspberry-pi\pack.ps1`. On the Pi, install
-with `--code-only` so the Pi's caches, settings and tokens are kept:
+After the first install the Pi updates straight from GitHub; no bundle needed.
+Push from Windows as usual, then on the Pi:
 
 ```bash
-rm -rf ~/dash-bundle && mkdir ~/dash-bundle && tar -xzf ~/investment-dashboard-pi-<stamp>.tar.gz -C ~/dash-bundle
-sudo bash ~/dash-bundle/deploy/raspberry-pi/pi/install.sh --code-only
+sudo bash /opt/investment-dashboard/deploy/raspberry-pi/pi/update.sh             # latest origin/main
+sudo bash /opt/investment-dashboard/deploy/raspberry-pi/pi/update.sh v1.4.0      # or a tag, branch or commit
+sudo bash /opt/investment-dashboard/deploy/raspberry-pi/pi/update.sh --rollback  # back to the previous version
 ```
 
-Every install first snapshots the Pi's current state to
-`~/dashboard-backups/pre-install-*.tar.gz`.
+Each update backs up the private state to `~/dashboard-backups`, checks out the
+ref, reinstalls server or research packages only if their manifests changed,
+rebuilds the client only if `client/` changed (after running its tests; the
+last good build stays in place until the new one succeeds), refreshes the
+systemd units and nginx site if they changed, restarts, and checks the API and
+nginx. Any failure puts the previous commit and build back. Options:
+`--skip-tests`, `--rebuild-client`.
+
+Private state is gitignored, so updates never touch it. A new gitignored file
+the client imports (like `position-seeds.ts`) has to be copied to the Pi by
+hand; the update stops and names it if one is missing.
+
+**Switching an existing bundle install to git (once):**
+
+```bash
+curl -fsSLo /tmp/update.sh https://raw.githubusercontent.com/javaidb/investment-dashboard/main/deploy/raspberry-pi/pi/update.sh
+sudo bash /tmp/update.sh --convert
+```
+
+It clones next to the live install, copies all private state across, installs
+and builds there while the dashboard keeps running, then stops the services
+(so the caches flush), copies the state again and swaps the folders. The old
+install is kept as `/opt/investment-dashboard.pre-git-<time>` and put back
+automatically if the new one does not come up.
+
+The bundle route (`pack.ps1` + `install.sh`) is still how to set up a new Pi
+with your data.
 
 ## Day-to-day on the Pi
 
