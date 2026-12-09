@@ -177,7 +177,7 @@ QUESTRADE_REFRESH_TOKEN=your_token_here
 
 - **Token rotation**: Questrade refresh tokens are single-use; each API session exchange returns a new one, which the server persists to `server/data/questrade/tokens.json` (git-ignored). If the server is offline long enough for the token to expire (~3 days unused), generate a new token and reconnect.
 - **Coexistence with CSVs**: existing `server/uploads/questrade/` CSVs remain the source of truth for the period they cover. The sync only counts API trades dated *after* the latest CSV coverage date (parsed from the `Activities_for_..._to_DDMonYYYY.csv` filenames), so nothing is ever double-counted. Keep the old CSVs — Questrade's API only serves ~16 months of history.
-- **Sync cadence**: click **Sync Now** on the Upload page, or let the built-in scheduler run it automatically on weekdays at 6pm. Each sync re-fetches a 7-day overlap window to catch late-settling trades, then reprocesses the portfolio if new trades arrived.
+- **Sync cadence**: click **Sync Now** on the Upload page, or let the built-in scheduler run it automatically every day at 6pm and 5 minutes after the server starts (daily, weekends included, so the refresh token never sits unused long enough to lapse). Each sync re-fetches a 7-day overlap window to catch late-settling trades, then reprocesses the portfolio if new trades arrived.
 - **Endpoints**: `GET /api/questrade/status`, `POST /api/questrade/token`, `POST /api/questrade/sync` (optional body `{ "startDate": "2026-01-01" }` to force a wider re-fetch).
 
 ## Troubleshooting
