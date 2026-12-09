@@ -1362,7 +1362,16 @@ const PortfolioSummary: React.FC = () => {
               unrealizedPnL: recurringInvestments.totals.profitLoss, // All P&L is unrealized for recurring investments
               realizedPnL: 0, // No realized P&L for recurring investments
               totalAmountSold: 0,
-              holdings: []
+              // Each fund carries real period changes computed server-side from its NAV
+              // history, so it goes through the same value-weighted aggregation as other types.
+              holdings: (recurringInvestments.investments || []).map((inv: any) => ({
+                symbol: inv.symbol,
+                currentValue: inv.currentValue || 0,
+                dailyChangePercent: inv.dailyChangePercent ?? null,
+                weeklyChangePercent: inv.weeklyChangePercent ?? null,
+                monthlyChangePercent: inv.monthlyChangePercent ?? null,
+                quarterlyChangePercent: inv.quarterlyChangePercent ?? null,
+              })) as unknown as Holding[]
             };
           }
 
@@ -1374,44 +1383,41 @@ const PortfolioSummary: React.FC = () => {
             // Calculate the overall return on investment
             const overallReturnPercent = totalInvested > 0 ? ((currentValue - totalInvested) / totalInvested) * 100 : 0;
 
-            // For categories with holdings data, calculate weighted changes from REAL historical data
-            // For Index Fund category (recurring investments), use the overall return
+            // Value-weighted changes from REAL historical data (stocks/ETFs/crypto from the
+            // historical cache; index funds from their NAV history via the recurring service).
             if (categoryData.holdings && categoryData.holdings.length > 0) {
-              const totalCurrentValue = categoryData.holdings.reduce((sum: number, h: Holding) =>
-                sum + (h.currentValue || 0), 0);
-
-              // Helper to aggregate array changes
+              // Weights are normalised over the holdings that actually HAVE data for the
+              // field, so a holding with missing history doesn't count as a 0% move.
               const aggregateArrayChanges = (field: 'dailyChangePercent' | 'weeklyChangePercent' | 'monthlyChangePercent'): number[] => {
                 const aggregated: number[] = [0, 0, 0];
-                let hasData = false;
+                let weightSum = 0;
 
                 categoryData.holdings.forEach((h: Holding) => {
                   const changeData = h[field];
                   if (Array.isArray(changeData) && changeData.length === 3 && h.currentValue) {
-                    const weight = totalCurrentValue > 0 ? h.currentValue / totalCurrentValue : 0;
                     changeData.forEach((val, idx) => {
-                      aggregated[idx] += val * weight;
+                      aggregated[idx] += val * h.currentValue!;
                     });
-                    hasData = true;
+                    weightSum += h.currentValue;
                   }
                 });
 
-                // Return the full array of 3 values for the ThreeSegmentPill
-                return hasData ? aggregated : [0, 0, 0];
+                // Empty array renders as "—" in ThreeSegmentPill rather than a fake 0.0
+                return weightSum > 0 ? aggregated.map(v => v / weightSum) : [];
               };
 
               const dailyChange = aggregateArrayChanges('dailyChangePercent');
               const weeklyChange = aggregateArrayChanges('weeklyChangePercent');
               const monthlyChange = aggregateArrayChanges('monthlyChangePercent');
 
-              const quarterlyChange = categoryData.holdings.reduce((sum: number, h: Holding) => {
+              let qSum = 0, qWeight = 0;
+              categoryData.holdings.forEach((h: Holding) => {
                 if (h.quarterlyChangePercent !== null && h.quarterlyChangePercent !== undefined && h.currentValue) {
-                  // Weight by current value
-                  const weight = totalCurrentValue > 0 ? h.currentValue / totalCurrentValue : 0;
-                  return sum + (h.quarterlyChangePercent * weight);
+                  qSum += h.quarterlyChangePercent * h.currentValue;
+                  qWeight += h.currentValue;
                 }
-                return sum;
-              }, 0);
+              });
+              const quarterlyChange = qWeight > 0 ? qSum / qWeight : 0;
 
               const capChange = (change: number, maxCap: number) => {
                 if (Math.abs(change) > maxCap) {
@@ -1429,27 +1435,15 @@ const PortfolioSummary: React.FC = () => {
                 yearlyChange: capChange(overallReturnPercent, 500) // Use actual ROI for yearly, capped
               };
             } else {
-              // For Index Fund (no holdings data), estimate based on overall return
-              // Index funds typically grow steadily, so distribute the yearly return across periods
-              const capChange = (change: number, maxCap: number) => {
-                if (Math.abs(change) > maxCap) {
-                  return change > 0 ? maxCap : -maxCap;
-                }
-                return change;
-              };
-
-              // Estimate changes from yearly return
-              const estimatedWeeklyChange = overallReturnPercent / 52;
-              const estimatedDailyChange = overallReturnPercent / 365;
-              const estimatedMonthlyChange = overallReturnPercent / 12;
-
+              // No per-holding data: show "—" for the period pills rather than inventing
+              // numbers by slicing the lifetime return into days/weeks/months.
               return {
-                dailyChange: [capChange(estimatedDailyChange, 3), capChange(estimatedDailyChange, 3), capChange(estimatedDailyChange, 3)],
-                weeklyChange: [capChange(estimatedWeeklyChange, 10), capChange(estimatedWeeklyChange, 10), capChange(estimatedWeeklyChange, 10)],
-                thisWeekChange: [capChange(estimatedWeeklyChange * 0.7, 7), capChange(estimatedWeeklyChange * 0.7, 7), capChange(estimatedWeeklyChange * 0.7, 7)],
-                monthlyChange: [capChange(estimatedMonthlyChange, 30), capChange(estimatedMonthlyChange, 30), capChange(estimatedMonthlyChange, 30)],
-                quarterlyChange: capChange(overallReturnPercent / 4, 125),
-                yearlyChange: capChange(overallReturnPercent, 500)
+                dailyChange: [] as number[],
+                weeklyChange: [] as number[],
+                thisWeekChange: [] as number[],
+                monthlyChange: [] as number[],
+                quarterlyChange: 0,
+                yearlyChange: Math.max(-500, Math.min(500, overallReturnPercent))
               };
             }
           };
