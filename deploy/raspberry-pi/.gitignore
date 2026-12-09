@@ -1,0 +1,2 @@
+# Packed bundles contain server/.env, Questrade tokens and personal trade data
+dist/
