@@ -35,6 +35,13 @@ export interface QualityResult {
     stale: boolean;
   } | null;
   score?: { passed: number; warned: number; failed: number; total: number };
+  /** The 100-point investment score; see server/utils/quality-score.js. */
+  score100?: {
+    earned: number; available: number; scaled: number | null; band: string | null; bandNote: string | null;
+    parts: { key: string; label: string; earned: number; available: number; max: number }[];
+    unscored: { label: string; max: number; reason: string }[];
+    concerns: string[]; historyYears: number; source: string | null;
+  };
 }
 
 // ── Check documentation (thresholds mirror server SCORING const) ─────────────
@@ -339,6 +346,12 @@ const FundamentalsScorecardPanel: React.FC = () => {
                 >
                   Score {sortKey === 'score' ? (sortDir === 'asc' ? '▲' : '▼') : '⇅'}
                 </th>
+                <th
+                  title="The 100-point investment score, scaled from the points that could be scored. Hover a value for the parts, what is left out, and any concerns."
+                  style={{ padding: '9px 10px', textAlign: 'center', color: '#4a5568', fontSize: '10px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em', fontFamily: MONO, background: '#10141c', whiteSpace: 'nowrap' }}
+                >
+                  Out of 100
+                </th>
                 {CHECK_DOCS.map(doc => {
                   const active = sortKey === doc.id;
                   const popupOpen = headerPopup?.doc.id === doc.id;
@@ -381,6 +394,25 @@ const FundamentalsScorecardPanel: React.FC = () => {
                         <span style={{ fontFamily: MONO, fontWeight: 700, fontSize: '12px', padding: '2px 8px', borderRadius: '4px', color: scoreColor(r.score!.passed, r.score!.total), border: `1px solid ${scoreColor(r.score!.passed, r.score!.total)}33`, background: `${scoreColor(r.score!.passed, r.score!.total)}14` }}>
                           {r.score!.passed}/{r.score!.total}
                         </span>
+                      </td>
+                      <td
+                        style={{ padding: '9px 10px', textAlign: 'center', whiteSpace: 'nowrap', fontFamily: MONO, fontSize: '11px' }}
+                        title={r.score100 ? [
+                          `${r.score100.earned} of the ${r.score100.available} points that could be scored (${r.score100.historyYears} years, ${r.score100.source ?? 'source unknown'})`,
+                          ...r.score100.parts.map(p => `${p.label}: ${p.earned}/${p.available} scored of ${p.max}`),
+                          r.score100.bandNote ?? '',
+                          r.score100.concerns.length ? `Concerns: ${r.score100.concerns.join('; ')}` : '',
+                          r.score100.unscored.length ? `Not scored: ${r.score100.unscored.map(u => `${u.label} (${u.max})`).join(', ')}` : '',
+                        ].filter(Boolean).join('\n') : 'No score'}
+                      >
+                        {r.score100 && r.score100.scaled != null ? (
+                          <>
+                            <div style={{ fontWeight: 700, color: !r.score100.band ? '#94a3b8' : r.score100.scaled >= 75 ? '#22c55e' : r.score100.scaled >= 65 ? '#f59e0b' : '#ef4444' }}>
+                              {r.score100.scaled}{r.score100.concerns.length ? ' ⚠' : ''}
+                            </div>
+                            <div style={{ fontSize: '9px', color: '#4a5568' }}>{r.score100.band ?? 'not banded'} · {r.score100.available} pts</div>
+                          </>
+                        ) : <span style={{ color: '#4a5568' }}>—</span>}
                       </td>
                       {CHECK_DOCS.map(doc => {
                         const c = r.checks![doc.id];
