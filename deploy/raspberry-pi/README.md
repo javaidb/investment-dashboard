@@ -148,6 +148,48 @@ automatically if the new one does not come up.
 The bundle route (`pack.ps1` + `install.sh`) is still how to set up a new Pi
 with your data.
 
+## Board alerts (Add / Trim / Sell to your phone)
+
+The server computes the Add / Trim / Sell board itself, with the client's own
+engine (`client/src/utils/trimEngine.ts`, loaded through sucrase) and the same
+API calls the Allocation page makes, so it no longer depends on someone opening
+that page. `server/services/headless-board.js` is the port; if the page's inputs
+change, change it too.
+
+| When (Toronto time) | What |
+|---|---|
+| Weekdays 18:20 | Board computed and logged (after the 18:00 Questrade sync). Alert listing what **started or stopped asking** since the last logged day. Nothing sent if nothing changed. |
+| Every 15 min, 09:30–16:00 weekdays | Board re-run on the latest prices. Alert the moment a row **starts asking** that was not asking at last night's board; each one once a day. |
+| Weekdays 09:00 | Digest: what is asking, then what is one step from a trigger. |
+
+Each alert gives the action, shares, C$, price, the reason, and a warning when
+the position reports earnings within `BOARD_EARNINGS_DAYS` (an add just before
+earnings is a bet on the report). SELL alerts are high priority, TRIM normal,
+ADD low.
+
+**Turn alerts on** in `/opt/investment-dashboard/server/.env` (see `env.example`):
+
+```bash
+NTFY_URL=https://ntfy.sh/<your-topic>
+BOARD_ALERTS=evening,intraday,digest
+```
+
+then `sudo systemctl restart investment-dashboard`. The alerts name your
+holdings and amounts: on ntfy.sh anyone who knows the topic can read them, so
+use a long random topic name, or a protected topic with `NTFY_TOKEN`.
+
+**Try it without waiting for the schedule:**
+
+```bash
+curl -s "http://localhost:5000/api/board/preview?kind=digest" | python3 -m json.tool   # what would be sent
+curl -s -X POST "http://localhost:5000/api/board/run?kind=evening&notify=0"             # compute + log, send nothing
+curl -s -X POST "http://localhost:5000/api/board/run?kind=digest"                       # send the digest now
+```
+
+If `dashpi-board` (the older 18:30 board alert) is also running, you will get
+two evening alerts; turn it off with `sudo systemctl disable --now dashpi-board.timer`.
+`journalctl -u investment-dashboard | grep '\[board\]'` shows each run and how long it took.
+
 ## Day-to-day on the Pi
 
 ```bash

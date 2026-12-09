@@ -117,6 +117,7 @@ app.use('/api/quality', qualityRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/research', researchRoutes);
 app.use('/api/questrade', questradeRoutes);
+app.use('/api/board', require('./routes/board'));
 
 // Watchlist endpoint - expose all tracked symbols (active, inactive, custom)
 app.get('/api/watchlist', (req, res) => {
@@ -491,6 +492,10 @@ app.listen(PORT, async () => {
   // so the startup cache preload gets the network first.
   setTimeout(() => { questradeRoutes.runScheduledSync(); }, 5 * 60 * 1000);
   console.log('⏰ Questrade sync scheduled 5 minutes after startup (when connected)');
+
+  // The Add / Trim / Sell board, computed here so it no longer depends on
+  // someone opening the Allocation page, and its phone alerts (NTFY_URL)
+  require('./services/board-alerts').schedule(cron);
 });
 
 module.exports = app; 
