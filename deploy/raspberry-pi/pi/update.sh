@@ -164,9 +164,14 @@ if [[ $CONVERT -eq 1 ]]; then
   as_user git clone -q "$REPO_URL" "$NEW"
   D="$NEW"
   [[ -n "$REF" ]] && G checkout -q --detach "$REF"
-  # Every gitignored path in the live install is private state (or a build product)
-  mapfile -t IGNORED < <(G --work-tree="$APP_DIR" ls-files --others --ignored --exclude-standard --directory \
-                         | grep -vE '(^|/)(node_modules|__pycache__)/$|^client/build/$')   # build products are rebuilt, never copied
+  # Private state = every path in the live install that the repo does not track and the
+  # repo's CURRENT .gitignore ignores. The live install's own .gitignore may be older
+  # (e.g. from before position-seeds.ts was made private), so it is not consulted.
+  # Build products are rebuilt, never copied; the research venv is kept to save time.
+  mapfile -t IGNORED < <(G --work-tree="$APP_DIR" ls-files --others --directory --no-empty-directory \
+                         | G check-ignore --no-index --stdin \
+                         | grep -vE '(^|/)(node_modules|__pycache__)/$|^client/build/$' || true)
+  [[ -d "$APP_DIR/research/.venv" ]] && IGNORED+=("research/.venv/")
   copy_state() { (cd "$APP_DIR" && printf '%s\n' "${IGNORED[@]}" | rsync -a --files-from=- -r ./ "$NEW/"); }
 
   say "Copying private state and building while the dashboard keeps running"
