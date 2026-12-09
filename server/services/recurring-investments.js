@@ -102,7 +102,8 @@ async function saveConfig(config) {
 
 /**
  * Clean contribution calculator with no hardcoded symbol overrides.
- * Used for investments that have contributionSegments defined.
+ * Used for every investment: once per contribution segment, or once for the
+ * whole schedule when an investment has no segments.
  */
 function calculateContributionsClean(startDate, endDate, frequency, dayOfWeek, amount) {
   const start = new Date(startDate);
@@ -124,124 +125,6 @@ function calculateContributionsClean(startDate, endDate, frequency, dayOfWeek, a
     contributions.push({ date: new Date(currentDate), amount });
     currentDate.setDate(currentDate.getDate() + intervalDays);
   }
-  return contributions;
-}
-
-/**
- * Calculate the number of contributions between two dates based on frequency
- * Returns array of contribution objects with date and amount
- */
-function calculateContributions(startDate, endDate, frequency, dayOfWeek, recurringAmount, symbol) {
-  const start = new Date(startDate);
-  const end = new Date(endDate);
-  const contributions = [];
-
-  // Map day names to JS day numbers (0 = Sunday, 1 = Monday, etc.)
-  const dayMap = {
-    'Sunday': 0, 'Monday': 1, 'Tuesday': 2, 'Wednesday': 3,
-    'Thursday': 4, 'Friday': 5, 'Saturday': 6
-  };
-
-  const targetDay = dayMap[dayOfWeek];
-
-  // Find the first occurrence of the target day on or after start date
-  let currentDate = new Date(start);
-  while (currentDate.getDay() !== targetDay) {
-    currentDate.setDate(currentDate.getDate() + 1);
-  }
-
-  // Calculate interval based on frequency
-  let intervalDays;
-  switch (frequency) {
-    case 'weekly':
-      intervalDays = 7;
-      break;
-    case 'biweekly':
-      intervalDays = 14;
-      break;
-    case 'monthly':
-      intervalDays = 30; // Approximate
-      break;
-    default:
-      intervalDays = 7;
-  }
-
-  // Transition date for amount changes (January 12, 2026)
-  const transitionDate = new Date('2026-01-12');
-
-  // Special dates - use UTC to avoid timezone issues
-  const specialPurchaseDate = new Date(Date.UTC(2026, 0, 9)); // Jan 9, 2026
-  const skippedRecurringDate = new Date(Date.UTC(2026, 0, 10)); // Jan 10, 2026
-
-  // Define amount changes for specific symbols
-  const amountChanges = {
-    'BNS397': { before: 0, after: 0 },   // NASDAQ Index Fund
-    'BNS381': { before: 0, after: 0 },   // Canadian Equity Index Fund
-    'BNS387': { before: 0, after: 0  },   // International Equity (unchanged)
-  };
-
-  // Generate all contribution dates with appropriate amounts
-  while (currentDate <= end) {
-    // Compare dates by converting to date-only strings to avoid timezone issues
-    const currentDateStr = currentDate.toISOString().split('T')[0];
-    const skippedDateStr = skippedRecurringDate.toISOString().split('T')[0];
-
-    // Skip the regular January 10, 2026 contribution for ALL funds
-    // (QQQ and XIU.TO had manual purchases on Jan 9, XEF.TO was skipped entirely this week)
-    if (currentDateStr === skippedDateStr) {
-      currentDate.setDate(currentDate.getDate() + intervalDays);
-      continue;
-    }
-
-    let contributionAmount = recurringAmount; // Default to original amount
-
-    // Check if this symbol has a defined amount change
-    if (amountChanges[symbol]) {
-      // Use the appropriate amount based on date
-      contributionAmount = currentDate >= transitionDate
-        ? amountChanges[symbol].after
-        : amountChanges[symbol].before;
-    }
-
-    contributions.push({
-      date: new Date(currentDate),
-      amount: contributionAmount
-    });
-    currentDate.setDate(currentDate.getDate() + intervalDays);
-  }
-
-  // Add special January 9, 2026 manual purchase for NASDAQ and Canadian Equity only
-  if (symbol === 'BNS397' || symbol === 'BNS381') {
-    if (specialPurchaseDate >= start && specialPurchaseDate <= end) {
-      // Insert the special purchase in chronological order
-      const specialContribution = {
-        date: new Date(specialPurchaseDate),
-        amount: 0
-      };
-
-      // Find the right position to insert
-      let inserted = false;
-      for (let i = 0; i < contributions.length; i++) {
-        if (contributions[i].date > specialPurchaseDate) {
-          contributions.splice(i, 0, specialContribution);
-          inserted = true;
-          break;
-        }
-      }
-
-      // If not inserted (either empty array or all dates are before), add at the end or beginning
-      if (!inserted) {
-        if (contributions.length === 0 || contributions[contributions.length - 1].date < specialPurchaseDate) {
-          contributions.push(specialContribution);
-        } else {
-          contributions.unshift(specialContribution);
-        }
-      }
-    }
-  }
-  // For BNS387 (International Equity), the entire week of Jan 9-10 was skipped
-  // It will resume on Jan 17, 2026 at the regular rate
-
   return contributions;
 }
 
@@ -281,13 +164,12 @@ async function calculateInvestmentMetrics(investment) {
     }
     contributions.sort((a, b) => a.date - b.date);
   } else {
-    contributions = calculateContributions(
+    contributions = calculateContributionsClean(
       investment.initialDate,
       today,
       investment.frequency,
       investment.dayOfWeek,
-      investment.recurringAmount,
-      investment.symbol
+      investment.recurringAmount
     );
   }
 
@@ -484,7 +366,6 @@ module.exports = {
   isCanadianFundCode,
   fetchCanadianFundHistory,
   fetchYahooWithFallback,
-  calculateContributions,
   calculateContributionsClean,
   calculateInvestmentMetrics,
   getAllRecurringInvestments,

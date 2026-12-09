@@ -145,11 +145,10 @@ function buildChartData(segments: AccountSegment[]) {
 
 const STORAGE_KEY = 'tax-accounts-planner-v1';
 
+// Empty on purpose: your plan lives in this browser's localStorage, and an
+// empty planner never overwrites the server's recurring-investments.json.
 const DEFAULT_ACCOUNTS: TaxAccount[] = [
-  {
-    type: 'tfsa', label: 'TFSA', color: '#34d399',
-    segments: [],
-  },
+  { type: 'tfsa', label: 'TFSA', color: '#34d399', segments: [] },
   { type: 'fhsa', label: 'FHSA', color: '#f59e0b', segments: [] },
   { type: 'rrsp', label: 'RRSP', color: '#60a5fa', segments: [] },
 ];
