@@ -1,0 +1,20 @@
+[Unit]
+Description=Investment dashboard research engine (Flask, port 5001)
+After=network-online.target investment-dashboard.service
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__/research
+ExecStart=__APP_DIR__/research/.venv/bin/python api.py
+Environment=TZ=__TZ__
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=15
+# Analysis runs are CPU-heavy; keep the API server responsive
+Nice=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
