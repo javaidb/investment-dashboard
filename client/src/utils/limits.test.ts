@@ -38,8 +38,10 @@ describe('your own limits', () => {
 
   it('flow through to a position, and a position’s own cap still wins', () => {
     applyLimits({ core: { cap: 10 }, ceilingPct: 12 });
-    expect(resolveFramework('MSFT', {})).toMatchObject({ role: 'Anchor', floorPct: 1, capPct: 10, ceilingPct: 12 });
-    expect(resolveFramework('MSFT', { MSFT: { capPct: 6 } } as any)).toMatchObject({ capPct: 6, ceilingPct: 12 });
+    // Give the position its role here rather than relying on the gitignored position seeds
+    const msft = { role: 'Anchor', sector: 'Tech' };
+    expect(resolveFramework('MSFT', { MSFT: msft } as any)).toMatchObject({ role: 'Anchor', floorPct: 1, capPct: 10, ceilingPct: 12 });
+    expect(resolveFramework('MSFT', { MSFT: { ...msft, capPct: 6 } } as any)).toMatchObject({ capPct: 6, ceilingPct: 12 });
   });
 
   it('go back to the defaults when cleared', () => {

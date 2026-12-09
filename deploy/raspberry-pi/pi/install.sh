@@ -88,6 +88,7 @@ PRIVATE=(
   server/data/recurring-investments.json
   client/src/data/tfsa-personal.ts
   client/src/data/rrsp-personal.ts
+  client/src/data/position-seeds.ts
 )
 # Paths the Pi generates and rsync --delete must leave alone
 GENERATED=(node_modules/ research/.venv/ logs/)
