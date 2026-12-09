@@ -50,6 +50,31 @@ async function fetchYahooWithFallback(symbol, period1, period2) {
 }
 
 /**
+ * Period % changes from an ascending close series, using the same bar-count
+ * windows as /api/portfolio/cache/*-changes so the Index Fund row is comparable
+ * to the other asset types: daily = 1 bar, weekly = 7, monthly = 30 (each as
+ * [oldest, middle, latest]), quarterly = 90 bars. Missing history → null.
+ */
+function computePeriodChanges(closes) {
+  const pct = (endIdx, span) => {
+    const startIdx = endIdx - span;
+    if (startIdx < 0 || !(closes[startIdx] > 0) || !(closes[endIdx] > 0)) return null;
+    return ((closes[endIdx] - closes[startIdx]) / closes[startIdx]) * 100;
+  };
+  const three = (span) => {
+    const last = closes.length - 1;
+    const out = [pct(last - 2 * span, span), pct(last - span, span), pct(last, span)];
+    return out.every(v => v != null) ? out : null;
+  };
+  return {
+    dailyChangePercent: three(1),
+    weeklyChangePercent: three(7),
+    monthlyChangePercent: three(30),
+    quarterlyChangePercent: pct(closes.length - 1, 90),
+  };
+}
+
+/**
  * Load recurring investments configuration
  */
 async function loadConfig() {
@@ -277,6 +302,7 @@ async function calculateInvestmentMetrics(investment) {
   let totalShares = 0;
   let currentPrice = 0;
   let currentValue = 0;
+  let periodChanges = computePeriodChanges([]);
 
   try {
     const purchaseDates   = [new Date(investment.initialDate), ...contributions.map(c => c.date)];
@@ -313,6 +339,7 @@ async function calculateInvestmentMetrics(investment) {
 
     // For each purchase, find the closest available price date and calculate shares
     const sortedDates = Object.keys(priceByDate).sort();
+    periodChanges = computePeriodChanges(sortedDates.map(d => priceByDate[d]));
     for (let i = 0; i < purchaseDates.length; i++) {
       const target = purchaseDates[i].toISOString().slice(0, 10);
       // Find closest date on or before target
@@ -343,6 +370,7 @@ async function calculateInvestmentMetrics(investment) {
     currentValue,
     profitLoss,
     profitLossPercent,
+    ...periodChanges,
     contributions: contributions.map(c => ({
       date: c.date.toISOString().split('T')[0],
       amount: c.amount
