@@ -118,6 +118,7 @@ app.use('/api/settings', settingsRoutes);
 app.use('/api/research', researchRoutes);
 app.use('/api/questrade', questradeRoutes);
 app.use('/api/board', require('./routes/board'));
+app.use('/api/holdings', require('./routes/holdings'));
 
 // Watchlist endpoint - expose all tracked symbols (active, inactive, custom)
 app.get('/api/watchlist', (req, res) => {
