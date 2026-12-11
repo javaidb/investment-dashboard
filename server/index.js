@@ -137,12 +137,20 @@ app.post('/api/holdings-cache/reload', (req, res) => {
   res.json({ success: true, entries: count });
 });
 
-// Health check endpoint
+// Health check endpoint; freshness says whether the data is keeping up (read by dashpi-watch)
 app.get('/api/health', (req, res) => {
+  let freshness = [];
+  try {
+    freshness = require('./services/freshness').dashboardFreshness({
+      portfolioCache: require('./portfolio-value-cache'), historicalCache: historicalDataCache });
+  } catch (error) {
+    console.error('Freshness check failed:', error.message);
+  }
   res.json({ 
     status: 'OK', 
     timestamp: new Date().toISOString(),
-    environment: process.env.NODE_ENV || 'development'
+    environment: process.env.NODE_ENV || 'development',
+    freshness
   });
 });
 
