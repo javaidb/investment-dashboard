@@ -477,6 +477,18 @@ app.listen(PORT, async () => {
 
   console.log('⏰ Scheduled automatic cache refresh every hour');
 
+  // Daily history rebuild after the close (4:30pm Toronto, weekdays).
+  // The hourly job above only refreshes current prices; the daily bars in
+  // historical/ and the portfolio's dailyRecords were otherwise rebuilt only at
+  // startup or when a page asked, so a server left running stopped adding days
+  // (and the 9:30 holdings card kept showing an old close). Phase 1 only: the
+  // screener / watchlist long tail is not needed day to day.
+  cron.schedule('30 16 * * 1-5', () => {
+    console.log('⏰ After-close history rebuild triggered by scheduler');
+    runStartupPreload({ includeLongTail: false });
+  }, { timezone: 'America/Toronto' });
+  console.log('⏰ Scheduled after-close history rebuild (4:30pm weekdays, Toronto)');
+
   // Daily Questrade sync after market close (6pm local, every day).
   // Weekends too: Questrade refresh tokens lapse after ~3 days unused, and
   // Friday 6pm to Monday 6pm is right at that limit. Weekend runs just find
