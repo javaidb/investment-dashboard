@@ -226,6 +226,16 @@ EMAs and RSI), so the card and the board agree. Code: `server/services/holdings-
 curl -s http://localhost:5000/api/holdings/technicals | python3 -m json.tool | head -40
 ```
 
+## Freshness in the health check
+
+`GET /api/health` lists whether the data is keeping up, in the format every service on the Pi
+shares: the latest daily portfolio record and the latest S&P 500 price, each stale after 4 days
+(a weekend plus a holiday). dashpi-watch alerts when one goes stale. Code: `server/services/freshness.js`.
+
+```bash
+curl -s http://localhost:5000/api/health | python3 -m json.tool
+```
+
 ## Day-to-day on the Pi
 
 ```bash
