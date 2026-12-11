@@ -536,6 +536,35 @@ async function ensureDialHistory() {
   }, { concurrency: 4, delayMs: 250 });
 }
 
+/**
+ * Everything the dashboard compares against rather than holds: the S&P 500 and the
+ * sector / thematic benchmark funds, and what the market dial reads (bonds, VIX,
+ * credit). None of them is a portfolio asset, so the after-close rebuild — which
+ * walks the portfolio's symbols — never reached them, and they were fetched only
+ * once a page found them over four days old: the benchmarks, the dial and the
+ * health check's "Price history (S&P 500)" all ran up to four closes behind.
+ */
+function marketSymbols() {
+  return [...new Set([...DIAL_SYMBOLS, ...allBenchmarkEtfs()])];
+}
+
+/**
+ * Bring every market symbol up to the last close. Cheap once they are current:
+ * refreshSymbol asks Yahoo only for the days since the last stored bar. One
+ * symbol failing is reported, not thrown, so the rest of the rebuild goes on.
+ */
+async function refreshMarketSymbols({ refresh = refreshSymbol, symbols = marketSymbols(),
+                                      concurrency = 4, delayMs = 250 } = {}) {
+  const result = { symbols: symbols.length, added: 0, failed: [] };
+  await runBatched(symbols, async (symbol) => {
+    let r;
+    try { r = await refresh(symbol); } catch (e) { r = { ok: false, error: e.message }; }
+    if (r && r.ok) result.added += r.added || 0;
+    else result.failed.push({ symbol, error: (r && r.error) || 'unknown error' });
+  }, { concurrency, delayMs });
+  return result;
+}
+
 /** Run an async worker over items with bounded concurrency and a pause between batches. */
 async function runBatched(items, worker, { concurrency = 5, delayMs = 350 } = {}) {
   for (let i = 0; i < items.length; i += concurrency) {
@@ -572,6 +601,8 @@ module.exports = {
   refreshSymbol,
   ensureFresh,
   runBatched,
+  marketSymbols,
+  refreshMarketSymbols,
   marketDial,
   ensureDialHistory,
 };

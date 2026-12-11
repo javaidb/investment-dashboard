@@ -6,7 +6,8 @@ const portfolioValuePreloader = require('./portfolio-value-preloader');
  * Warm the caches in the order the dashboard actually needs them.
  *
  * Phase 1 is everything the portfolio pages read: prices for assets you hold now
- * or have ever held, then portfolio value, then daily P&L. Phase 2 is the long
+ * or have ever held, then the benchmarks and market dial they compare against,
+ * then portfolio value, then daily P&L. Phase 2 is the long
  * tail — screener universe, watchlist-only names, symbols seen in CSVs but never
  * traded — which no portfolio page depends on and which used to be interleaved
  * with phase 1, so a startup spent ~70s fetching screener names before the P&L
@@ -36,6 +37,13 @@ async function runStartupPreload({ includeLongTail = true } = {}) {
     } else {
       console.log(`⚠️ Phase 1 prices failed: ${priceResult.message}`);
     }
+
+    // Benchmarks and the market dial are not portfolio assets, so the pass above
+    // skips them; P&L's benchmark returns read them next, so refresh them first
+    const marketData = require('./utils/market-data');
+    const market = await marketData.refreshMarketSymbols();
+    console.log(`✅ Phase 1 market symbols: ${market.symbols} checked, ${market.added} new bar(s)`
+      + (market.failed.length ? `, failed: ${market.failed.map(f => `${f.symbol} (${f.error})`).join(', ')}` : ''));
 
     console.log('💰 Phase 1: portfolio value over time...');
     const portfolioValueResult = await portfolioValuePreloader.prePopulatePortfolioValue();
