@@ -216,6 +216,16 @@ no price yet; 404 before there is any history. `?portfolio=` picks a portfolio o
 The cache behind it, `server/data/cache/portfolio-value-cache.json`, is written whole (temp file +
 rename), so programs that still read the file never see half of it.
 
+`GET /api/holdings/technicals` adds where each holding stands, for dashpi-ops' holdings card:
+weight, P&L, moves (1D, 1W, 1M, 3M, YTD), distance from the 50/200-day EMAs and the 50/200-week
+averages, RSI(14), distance from the 52-week high, 3-month return against the S&P 500, and the
+broker(s) it's held at. It uses the Add/Trim board's own price series (closes in CAD, the same
+EMAs and RSI), so the card and the board agree. Code: `server/services/holdings-technicals.js`.
+
+```bash
+curl -s http://localhost:5000/api/holdings/technicals | python3 -m json.tool | head -40
+```
+
 ## Day-to-day on the Pi
 
 ```bash
