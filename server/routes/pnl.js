@@ -2458,3 +2458,6 @@ async function runStartupCatchUp() {
 
 module.exports = router;
 module.exports.runStartupCatchUp = runStartupCatchUp;
+// The board's price series and indicators, shared with /api/holdings/technicals
+module.exports.buildPriceSeries = buildPriceSeries;
+module.exports.technicalSnapshot = technicalSnapshot;
