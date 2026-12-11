@@ -82,12 +82,15 @@ class PortfolioValueCache {
     }
   }
 
-  // Save cache to file
+  // Save cache to file, atomically (temp file + rename): other programs on the Pi
+  // (edgar-watcher, dashpi-holdings) read this file and must never see half of it
   saveCache() {
     try {
       this.ensureCacheDirectory();
       const cacheData = Object.fromEntries(this.cache);
-      fs.writeFileSync(this.cacheFile, JSON.stringify(cacheData, null, 2));
+      const tmpFile = `${this.cacheFile}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(cacheData, null, 2));
+      fs.renameSync(tmpFile, this.cacheFile);
     } catch (error) {
       console.error('❌ Could not save portfolio value cache:', error.message);
     }
