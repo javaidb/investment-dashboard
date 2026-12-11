@@ -199,6 +199,23 @@ If `dashpi-board` (the older 18:30 board alert) is also running, you will get
 two evening alerts; turn it off with `sudo systemctl disable --now dashpi-board.timer`.
 `journalctl -u investment-dashboard | grep '\[board\]'` shows each run and how long it took.
 
+## Holdings for other programs on the Pi
+
+`GET /api/holdings` lists what the portfolio holds now: the latest day of the portfolio value
+history, positions with shares > 0, largest first. edgar-watcher builds its watchlist from it
+(and falls back to the cache file when the dashboard is down).
+
+```bash
+curl -s http://localhost:5000/api/holdings | python3 -m json.tool
+```
+
+`{"schema": 1, "portfolio": "combined", "asOf": "YYYY-MM-DD", "updatedAt", "holdings": [{"symbol",
+"shares", "marketValue", "closePrice", "costBasis"}]}`: values in CAD, `marketValue` 0 when there is
+no price yet; 404 before there is any history. `?portfolio=` picks a portfolio other than `combined`.
+
+The cache behind it, `server/data/cache/portfolio-value-cache.json`, is written whole (temp file +
+rename), so programs that still read the file never see half of it.
+
 ## Day-to-day on the Pi
 
 ```bash
