@@ -1,13 +1,18 @@
 const fs = require('fs');
 const path = require('path');
 
+const SYMBOL_RE = /^[A-Z0-9][A-Z0-9.\-]{0,14}$/;
+
 class WatchlistCache {
-  constructor() {
-    this.cacheFile = path.join(__dirname, 'data', 'cache', 'watchlist-cache.json');
+  constructor(cacheFile = path.join(__dirname, 'data', 'cache', 'watchlist-cache.json')) {
+    this.cacheFile = cacheFile;
     this.cache = {
       active: [], // symbols with quantity > 0
       inactive: [], // symbols with quantity === 0 (all shares sold)
-      custom: [] // manually added symbols to track
+      custom: [], // manually added symbols to track
+      // why a custom symbol was added, when another program added it:
+      // { SYMBOL: { reason: 'insider', note, source, addedAt } }; symbols added by hand have none
+      reasons: {}
     };
     this.ensureCacheDirectory();
     this.loadCache();
@@ -36,7 +41,8 @@ class WatchlistCache {
         this.cache = {
           active: loaded.active || [],
           inactive: loaded.inactive || [],
-          custom: loaded.custom || []
+          custom: loaded.custom || [],
+          reasons: loaded.reasons || {}
         };
         console.log(`📋 Loaded watchlist: ${this.cache.active.length} active, ${this.cache.inactive.length} inactive, ${this.cache.custom.length} custom symbols`);
       } else {
@@ -44,7 +50,7 @@ class WatchlistCache {
       }
     } catch (error) {
       console.warn('⚠️ Could not load watchlist cache:', error.message);
-      this.cache = { active: [], inactive: [], custom: [] };
+      this.cache = { active: [], inactive: [], custom: [], reasons: {} };
     }
   }
 
@@ -109,6 +115,7 @@ class WatchlistCache {
       active: [...this.cache.active],
       inactive: [...this.cache.inactive],
       custom: [...this.cache.custom],
+      reasons: { ...this.cache.reasons },
       totalSymbols: this.cache.active.length + this.cache.inactive.length + this.cache.custom.length
     };
   }
@@ -160,7 +167,7 @@ class WatchlistCache {
     const activeCount = this.cache.active.length;
     const inactiveCount = this.cache.inactive.length;
 
-    this.cache = { active: [], inactive: [] };
+    this.cache = { active: [], inactive: [], custom: this.cache.custom, reasons: this.cache.reasons };
     this.saveCache();
 
     console.log(`🧹 Cleared watchlist: ${activeCount} active, ${inactiveCount} inactive symbols removed`);
@@ -194,6 +201,7 @@ class WatchlistCache {
     const wasCustom = this.cache.custom.includes(upperSymbol);
 
     this.cache.custom = this.cache.custom.filter(s => s !== upperSymbol);
+    delete this.cache.reasons[upperSymbol];
 
     if (wasCustom) {
       this.saveCache();
@@ -202,6 +210,42 @@ class WatchlistCache {
     }
 
     return false;
+  }
+
+  // Add symbols to the custom list only if they are nowhere in the watchlist yet (not active,
+  // inactive or custom), with why. For other programs (edgar-watcher's insider buys): unlike
+  // addCustomSymbol, it never moves a held or sold symbol. Saves once.
+  //   entries: [{ symbol, reason, note, source }]
+  //   returns { added: [...], existing: [...], invalid: [...] }
+  addCustomIfNew(entries) {
+    const result = { added: [], existing: [], invalid: [] };
+    const known = new Set([...this.cache.active, ...this.cache.inactive, ...this.cache.custom]);
+    const now = new Date().toISOString();
+    for (const entry of entries) {
+      const symbol = String((entry && entry.symbol) || '').trim().toUpperCase();
+      if (!SYMBOL_RE.test(symbol)) {
+        result.invalid.push(String((entry && entry.symbol) || ''));
+        continue;
+      }
+      if (known.has(symbol)) {
+        result.existing.push(symbol);
+        continue;
+      }
+      known.add(symbol);
+      this.cache.custom.push(symbol);
+      const meta = { addedAt: now };
+      for (const key of ['reason', 'note', 'source']) {
+        if (entry[key] != null && String(entry[key]).trim()) meta[key] = String(entry[key]).trim().slice(0, 200);
+      }
+      this.cache.reasons[symbol] = meta;
+      result.added.push(symbol);
+    }
+    if (result.added.length) {
+      this.cache.custom.sort();
+      this.saveCache();
+      console.log(`➕ Added ${result.added.length} custom symbols: ${result.added.join(', ')}`);
+    }
+    return result;
   }
 
   // Reload cache from disk
@@ -226,3 +270,4 @@ class WatchlistCache {
 const watchlistCache = new WatchlistCache();
 
 module.exports = watchlistCache;
+module.exports.WatchlistCache = WatchlistCache;

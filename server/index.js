@@ -119,17 +119,8 @@ app.use('/api/research', researchRoutes);
 app.use('/api/questrade', questradeRoutes);
 app.use('/api/board', require('./routes/board'));
 app.use('/api/holdings', require('./routes/holdings'));
-
-// Watchlist endpoint - expose all tracked symbols (active, inactive, custom)
-app.get('/api/watchlist', (req, res) => {
-  res.json(watchlistCache.getWatchlist());
-});
-
-// Reload watchlist cache from disk
-app.post('/api/watchlist/reload', (req, res) => {
-  const stats = watchlistCache.reloadCache();
-  res.json({ success: true, stats });
-});
+// Every tracked symbol (active, inactive, custom), and adding custom ones from other programs
+app.use('/api/watchlist', require('./routes/watchlist'));
 
 // Reload holdings cache from disk
 app.post('/api/holdings-cache/reload', (req, res) => {
