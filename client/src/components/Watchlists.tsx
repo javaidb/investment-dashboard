@@ -2,11 +2,25 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from 'react-query';
 import axios from 'axios';
 
+interface WatchlistReason {
+  reason?: string;
+  note?: string;
+  source?: string;
+  addedAt?: string;
+}
+
 interface WatchlistData {
   active: string[];
   inactive: string[];
   custom: string[];
+  reasons?: { [symbol: string]: WatchlistReason };
   totalSymbols: number;
+}
+
+// "insider · CEO bought $1.2M · added Dec 11" for the chip's hover text
+function reasonTitle(r: WatchlistReason): string {
+  const added = r.addedAt ? `added ${new Date(r.addedAt).toLocaleDateString()}` : '';
+  return [r.reason, r.note, added, r.source ? `by ${r.source}` : ''].filter(Boolean).join(' · ');
 }
 
 const Watchlists: React.FC = () => {
@@ -97,6 +111,7 @@ const Watchlists: React.FC = () => {
   const activeSymbols = watchlistData?.active || [];
   const inactiveSymbols = watchlistData?.inactive || [];
   const customSymbols = watchlistData?.custom || [];
+  const reasons = watchlistData?.reasons || {};
 
   return (
     <div style={{
@@ -170,6 +185,7 @@ const Watchlists: React.FC = () => {
               activeSymbols.map((symbol) => (
                 <span
                   key={symbol}
+                  title={reasons[symbol] ? reasonTitle(reasons[symbol]) : undefined}
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -387,6 +403,19 @@ const Watchlists: React.FC = () => {
                   }}
                 >
                   {symbol}
+                  {reasons[symbol]?.reason && (
+                    <span style={{
+                      fontSize: '10px',
+                      fontWeight: 500,
+                      color: '#fbbf24',
+                      backgroundColor: 'rgba(251,191,36,0.12)',
+                      borderRadius: '3px',
+                      padding: '0 4px',
+                      textTransform: 'lowercase'
+                    }}>
+                      {reasons[symbol].reason}
+                    </span>
+                  )}
                   <button
                     onClick={() => handleRemoveCustomSymbol(symbol)}
                     style={{
