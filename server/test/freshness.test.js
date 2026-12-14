@@ -18,6 +18,8 @@ test('fresh through a weekend, stale after four days', () => {
   assert.strictEqual(hist.ageMinutes, (2 * 24 + 14) * 60);
   assert.strictEqual(hist.stale, false);
   assert.strictEqual(px.updatedAt, '2026-12-04');
+  assert.strictEqual(hist.schedule, 'weekdays at 4:30 pm Toronto, after the close (and at start-up)');
+  assert.strictEqual(px.schedule, hist.schedule);
   // Still Friday's on Wednesday afternoon: Monday and Tuesday are missing
   [hist, px] = dashboardFreshness({ portfolioCache: portfolio('2026-12-04'), historicalCache: prices(['2026-12-04']),
                                    now: at('2026-12-09T14:00:00Z') });
