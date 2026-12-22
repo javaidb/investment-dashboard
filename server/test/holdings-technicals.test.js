@@ -80,6 +80,8 @@ test('each holding against its averages and the S&P 500', async () => {
   assert.ok(sink.aboveEma50Pct < 0 && sink.above200wSmaPct === null);  // 80 weeks: no 200-week average
   assert.ok(Math.abs(nova.fromHigh52wPct) < 1e-9);                     // at its high
   assert.ok(nova.vsBenchmark3mPct > 0 && sink.vsBenchmark3mPct < 0);
+  assert.strictEqual(sink.shift.direction, 'down');
+  assert.strictEqual(sink.shift.against, 'SPY');                       // no sector given
   assert.strictEqual(result.benchmark.symbol, 'SPY');
   assert.ok(result.benchmark.moves.ytd > 0);
 });

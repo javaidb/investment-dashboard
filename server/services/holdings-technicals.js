@@ -2,12 +2,16 @@
  * Where each holding stands, for the phone's holdings card (dashpi-ops) and anything
  * else on the Pi that wants it: weight, P&L, moves over 1D/1W/1M/3M/YTD, distance from
  * the 50/200-day EMAs and the 50/200-week averages, RSI(14), distance from the 52-week
- * high, 3-month return against the S&P 500, and the broker(s) it is held at.
+ * high, 3-month return against the S&P 500, whether its move is a real change or a blip
+ * (trend-shift.js), and the broker(s) it is held at.
  *
  * Built from the same price series the Add/Trim board uses (buildPriceSeries: closes in
  * CAD, EMAs seeded from a simple average), and the board's RSI (technicalSnapshot), so
  * the card and the board can never disagree about where a holding sits.
  */
+const { trendShift } = require('./trend-shift');
+const { SECTOR_ETF_MAP } = require('../utils/market-data');
+
 const BENCHMARK = 'SPY';
 // Moves: key -> calendar days back (1 = the previous close; null = since last year's final close)
 const PERIODS = { d1: 1, w1: 7, m1: 30, m3: 91, ytd: null };
@@ -71,17 +75,32 @@ function tradeFacts(trades) {
   return out;
 }
 
+/** What a holding is compared with to tell its own move from its sector's: { symbol, type },
+ *  or null for a broad-market fund, which is the market. Crypto is held against Bitcoin, and
+ *  Bitcoin against the S&P 500. */
+function benchmarkFor(symbol, sector, crypto) {
+  if (crypto || symbol === 'BTC') return symbol === 'BTC' ? { symbol: BENCHMARK, type: 's' } : { symbol: 'BTC', type: 'c' };
+  if (sector === 'Broad Market' || symbol === BENCHMARK) return null;
+  if (sector === 'Cryptocurrency') return { symbol: 'BTC', type: 'c' };   // a listed coin fund
+  const fund = SECTOR_ETF_MAP[sector];
+  return { symbol: fund && fund !== symbol ? fund : BENCHMARK, type: 's' };
+}
+
 /**
  * holdings: the latest day's positions ({symbol, shares, marketValue, costBasis}, see
  * routes/holdings.js); trades: the master portfolio's trades; seriesFor(symbol, type):
- * the board's series [{date, close, ema50, ema200}] oldest first; rsiOf(closes): RSI(14).
+ * the board's series [{date, close, ema50, ema200}] oldest first; rsiOf(closes): RSI(14);
+ * sectorOf(symbol): its sector as the dashboard labels it, or null.
  */
-async function computeTechnicals({ holdings, trades, seriesFor, rsiOf }) {
+async function computeTechnicals({ holdings, trades, seriesFor, rsiOf, sectorOf = () => null }) {
   const facts = tradeFacts(trades);
   const held = holdings.filter(h => h.shares > 1e-9 && h.marketValue > 1);
   const total = held.reduce((s, h) => s + h.marketValue, 0);
   const bench = await seriesFor(BENCHMARK, 's');
   const benchMoves = Object.fromEntries(Object.entries(PERIODS).map(([k, d]) => [k, move(bench, d)]));
+
+  const benches = { [BENCHMARK]: bench };
+  const benchSeries = async ({ symbol, type }) => (benches[symbol] ??= (await seriesFor(symbol, type)).filter(p => p.close > 0));
 
   const rows = [], missing = [];
   for (const h of held) {
@@ -92,6 +111,10 @@ async function computeTechnicals({ holdings, trades, seriesFor, rsiOf }) {
     const last = series[series.length - 1];
     const weekly = weeklyCloses(series);
     const moves = Object.fromEntries(Object.entries(PERIODS).map(([k, d]) => [k, move(series, d)]));
+    let against = benchmarkFor(h.symbol, sectorOf(h.symbol), type === 'c');
+    // A sector fund with no prices here yet: the market is the next best comparison
+    if (against && !(await benchSeries(against)).length) against = { symbol: BENCHMARK, type: 's' };
+    const shift = trendShift(series, against && await benchSeries(against), { crypto: type === 'c' });
     rows.push({
       symbol: h.symbol,
       type,
@@ -107,10 +130,11 @@ async function computeTechnicals({ holdings, trades, seriesFor, rsiOf }) {
       rsi14: rsiOf(closes),
       fromHigh52wPct: (last.close / Math.max(...closes.slice(-252)) - 1) * 100,
       vsBenchmark3mPct: moves.m3 == null || benchMoves.m3 == null ? null : moves.m3 - benchMoves.m3,
+      shift: shift && { ...shift, against: shift.checks.specific ? against.symbol : null },
     });
   }
   rows.sort((a, b) => b.weightPct - a.weightPct);
   return { benchmark: { symbol: BENCHMARK, moves: benchMoves }, holdings: rows, missing };
 }
 
-module.exports = { computeTechnicals, move, weeklyCloses, tradeFacts, BENCHMARK, PERIODS };
+module.exports = { computeTechnicals, move, weeklyCloses, tradeFacts, benchmarkFor, BENCHMARK, PERIODS };
