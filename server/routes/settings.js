@@ -90,3 +90,4 @@ router.put('/:key', (req, res) => {
 });
 
 module.exports = router;
+module.exports.loadSettings = loadSettings;
