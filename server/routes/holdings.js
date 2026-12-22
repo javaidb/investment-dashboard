@@ -2,6 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const portfolioValueCache = require('../portfolio-value-cache');
+const holdingsCache = require('../cache');
 const { computeTechnicals } = require('../services/holdings-technicals');
 
 const PORTFOLIO_FILE = path.join(__dirname, '../data/cache', 'portfolios.json');
@@ -21,8 +22,12 @@ const PORTFOLIO_FILE = path.join(__dirname, '../data/cache', 'portfolios.json');
  *   { schema: 1, portfolio, asOf, updatedAt, benchmark: { symbol: "SPY", moves },
  *     holdings: [{ symbol, type, brokers, weightPct, pnlPct, closeDate, moves: { d1, w1, m1,
  *       m3, ytd }, aboveEma50Pct, aboveEma200Pct, above50wSmaPct, above200wSmaPct, rsi14,
- *       fromHigh52wPct, vsBenchmark3mPct }],
+ *       fromHigh52wPct, vsBenchmark3mPct, shift }],
  *     missing: [symbols with under 30 days of prices] }
+ * shift: is the move a real change or a blip (services/trend-shift.js has the rules):
+ *   { verdict: real|unconfirmed|blip|none, direction: up|down|null, agree, of, since, sessions,
+ *     movePct, against: sector fund, checks: { size, held, trend, specific } }, each check with
+ *   dir +1 / -1 / 0; null with too little history.
  * Percentages; null where there is too little history. Prices in CAD, as on the board.
  */
 function latestHoldings(entry) {
@@ -57,6 +62,7 @@ function boardSeries() {
   return {
     seriesFor: async (symbol, type) => (await pnl.buildPriceSeries(symbol, type)).series,
     rsiOf: (closes) => pnl.technicalSnapshot(closes).rsi ?? null,
+    sectorOf: (symbol) => holdingsCache.get(symbol)?.sector || null,
   };
 }
 
@@ -95,3 +101,4 @@ function makeRouter(cache = portfolioValueCache, { trades = readTrades, series =
 module.exports = makeRouter();
 module.exports.makeRouter = makeRouter;
 module.exports.latestHoldings = latestHoldings;
+module.exports.readTrades = readTrades;

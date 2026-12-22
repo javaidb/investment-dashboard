@@ -281,6 +281,12 @@ averages, RSI(14), distance from the 52-week high, 3-month return against the S&
 broker(s) it's held at. It uses the Add/Trim board's own price series (closes in CAD, the same
 EMAs and RSI), so the card and the board agree. Code: `server/services/holdings-technicals.js`.
 
+Each holding also has `shift`: whether its move is a `real` change, `unconfirmed`, a `blip` or
+`none`, from four checks (size for its own volatility, held for weeks, trend turned and clean, more
+than its sector's move), with the direction, the date it began and the move since. The rules are at
+the top of `server/services/trend-shift.js`. It describes what has happened and does not predict:
+`cd server && node scripts/replay-trend-shift.js` replays it over the price cache to check.
+
 ```bash
 curl -s http://localhost:5000/api/holdings/technicals | python3 -m json.tool | head -40
 ```
