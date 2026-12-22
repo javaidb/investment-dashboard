@@ -13,7 +13,7 @@
  *   2. Its inputs come from the same API endpoints with the same parameters
  *      the page uses, assembled by a line-for-line port of the page's
  *      useMemo blocks (Allocation.tsx fetchMomentumData, PositionActionBoard
- *      enrichedIndicators / resolved / board-log effect).
+ *      enrichedIndicators / resolved / governed / board-log effect).
  * If either of those changes in the client, change it here too.
  */
 const path = require('path');
@@ -56,6 +56,7 @@ function loadEngine() {
     portfolio: require(path.join(CLIENT_SRC, 'data/portfolio-framework')),
     fundamentals: require(path.join(CLIENT_SRC, 'utils/fundamentals')),
     settings: require(path.join(CLIENT_SRC, 'utils/userSettings')),
+    replay: require(path.join(CLIENT_SRC, 'utils/boardReplay')),
   };
   return engine;
 }
@@ -207,7 +208,15 @@ async function computeBoard({ base, portfolioId = 'master-portfolio', log = fals
     cash: LIMITS.cash.balanceCAD != null ? { balanceCAD: LIMITS.cash.balanceCAD, minPct: LIMITS.cash.minPct } : null,
   });
 
-  // The board-log rows, exactly as the page builds them …
+  // governed — PositionActionBoard: a kind of suggestion with a poor record gives no order. The
+  // records are the audit's last results, which the page saves with the other settings.
+  const kept = parse(E.replay.savedBacktestsKey(portfolioId), {});
+  const records = E.replay.trackRecords(kept.universe, kept.holdings, E.replay.policyKeyOf(policy));
+  const governed = E.replay.governActions(board.actions, records, policy.audit);
+  const heldBack = governed.filter((a) => a.governed?.from);
+  const heldSymbols = new Set(heldBack.map((a) => a.symbol));
+
+  // The board-log rows, exactly as the page builds them: ungoverned, so a rule held back keeps being graded …
   const asking = (a) => a.direction !== 'hold' || (a.pending && a.near);
   const logRows = board.actions.filter(asking).filter((a) => !a.suppressed).map((a) => ({
     symbol: a.symbol,
@@ -216,9 +225,10 @@ async function computeBoard({ base, portfolioId = 'master-portfolio', log = fals
     tag: a.reasonTag,
     amountCAD: a.amountCAD,
     priceCAD: enriched[a.symbol]?.closeCAD ?? null,
+    ...(heldSymbols.has(a.symbol) ? { withheld: true } : {}),
   }));
-  // … and a fuller copy of the same rows for the phone: shares, the reason in words, earnings
-  const rows = board.actions.filter(asking).map((a) => ({
+  // … and a fuller copy for the phone, of what the page shows: shares, the reason in words, earnings
+  const rows = governed.filter(asking).map((a) => ({
     symbol: a.symbol,
     direction: a.direction === 'hold' ? a.pending : a.direction,
     state: a.direction === 'hold' ? 'close' : 'ask',
@@ -233,6 +243,11 @@ async function computeBoard({ base, portfolioId = 'master-portfolio', log = fals
     suppressed: !!a.suppressed,
   }));
 
+  const withheld = heldBack.map((a) => ({
+    symbol: a.symbol, direction: a.governed.from, tag: a.reasonTag,
+    standing: a.governed.standing, note: a.governed.note,
+  }));
+
   let h = 5381;
   const rulesText = JSON.stringify({ ...policy, audit: undefined });
   for (let i = 0; i < rulesText.length; i++) h = ((h * 33) ^ rulesText.charCodeAt(i)) >>> 0;
@@ -241,7 +256,7 @@ async function computeBoard({ base, portfolioId = 'master-portfolio', log = fals
   if (log && board.actions.length > 0) {
     await post('/api/pnl/board-log', { rows: logRows, rules, riskOff: market?.dial?.riskOff ?? null });
   }
-  return { asOf: new Date().toISOString(), rules, riskOff: market?.dial?.riskOff ?? null, rows, logged: log, tookMs: Date.now() - started };
+  return { asOf: new Date().toISOString(), rules, riskOff: market?.dial?.riskOff ?? null, rows, withheld, logged: log, tookMs: Date.now() - started };
 }
 
 module.exports = { computeBoard, loadEngine };

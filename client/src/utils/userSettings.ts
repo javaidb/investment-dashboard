@@ -19,6 +19,8 @@ export const SYNCED_KEYS = [
   'timing-user-targets',
   'trim-policy-v1',
   'portfolio-framework-limits-v1',
+  // The audit's last results: the server's board needs them to hold back the same rows as the page
+  'board-backtests-v2:master-portfolio',
 ] as const;
 
 /** Views already listen for this to re-read localStorage. */

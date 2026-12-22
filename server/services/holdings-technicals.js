@@ -10,6 +10,7 @@
  * the card and the board can never disagree about where a holding sits.
  */
 const { trendShift } = require('./trend-shift');
+const { suggest, readBoard } = require('./suggest');
 const { SECTOR_ETF_MAP } = require('../utils/market-data');
 
 const BENCHMARK = 'SPY';
@@ -90,9 +91,10 @@ function benchmarkFor(symbol, sector, crypto) {
  * holdings: the latest day's positions ({symbol, shares, marketValue, costBasis}, see
  * routes/holdings.js); trades: the master portfolio's trades; seriesFor(symbol, type):
  * the board's series [{date, close, ema50, ema200}] oldest first; rsiOf(closes): RSI(14);
- * sectorOf(symbol): its sector as the dashboard labels it, or null.
+ * sectorOf(symbol): its sector as the dashboard labels it, or null; board: the last computed
+ * Add/Trim board (board-latest.json), or null.
  */
-async function computeTechnicals({ holdings, trades, seriesFor, rsiOf, sectorOf = () => null }) {
+async function computeTechnicals({ holdings, trades, seriesFor, rsiOf, sectorOf = () => null, board = null }) {
   const facts = tradeFacts(trades);
   const held = holdings.filter(h => h.shares > 1e-9 && h.marketValue > 1);
   const total = held.reduce((s, h) => s + h.marketValue, 0);
@@ -102,6 +104,7 @@ async function computeTechnicals({ holdings, trades, seriesFor, rsiOf, sectorOf 
   const benches = { [BENCHMARK]: bench };
   const benchSeries = async ({ symbol, type }) => (benches[symbol] ??= (await seriesFor(symbol, type)).filter(p => p.close > 0));
 
+  const { rows: asking, held: withheld, ...boardState } = readBoard(board);
   const rows = [], missing = [];
   for (const h of held) {
     const type = facts[h.symbol]?.crypto ? 'c' : 's';
@@ -132,9 +135,11 @@ async function computeTechnicals({ holdings, trades, seriesFor, rsiOf, sectorOf 
       vsBenchmark3mPct: moves.m3 == null || benchMoves.m3 == null ? null : moves.m3 - benchMoves.m3,
       shift: shift && { ...shift, against: shift.checks.specific ? against.symbol : null },
     });
+    const row = rows[rows.length - 1];
+    row.suggestion = suggest({ ...row, shares: h.shares, sector: type === 'c' ? 'Cryptocurrency' : sectorOf(h.symbol) }, asking[h.symbol], withheld[h.symbol]);
   }
   rows.sort((a, b) => b.weightPct - a.weightPct);
-  return { benchmark: { symbol: BENCHMARK, moves: benchMoves }, holdings: rows, missing };
+  return { board: boardState, benchmark: { symbol: BENCHMARK, moves: benchMoves }, holdings: rows, missing };
 }
 
 module.exports = { computeTechnicals, move, weeklyCloses, tradeFacts, benchmarkFor, BENCHMARK, PERIODS };

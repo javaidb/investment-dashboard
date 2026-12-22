@@ -287,6 +287,15 @@ than its sector's move), with the direction, the date it began and the move sinc
 the top of `server/services/trend-shift.js`. It describes what has happened and does not predict:
 `cd server && node scripts/replay-trend-shift.js` replays it over the price cache to check.
 
+And `suggestion`: `sell`, `trim` or `add` when the last computed Add/Trim board asks for it (with
+its size as a share of the position), otherwise `review`, `ready`, `wait` or `hold`, each with a
+reason. Code: `server/services/suggest.js`. `board.stale` is true when the board is over 4.5 days
+old; then no trade is suggested.
+
+The server's board holds back suggestions with a poor track record, as the Allocation page does.
+It uses the page's last AUDIT results, saved with the other settings: open the page once in the
+browser where AUDIT was run to send them. Until then nothing is held back.
+
 ```bash
 curl -s http://localhost:5000/api/holdings/technicals | python3 -m json.tool | head -40
 ```
