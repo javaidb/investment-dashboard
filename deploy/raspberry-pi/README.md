@@ -199,6 +199,40 @@ If `dashpi-board` (the older 18:30 board alert) is also running, you will get
 two evening alerts; turn it off with `sudo systemctl disable --now dashpi-board.timer`.
 `journalctl -u investment-dashboard | grep '\[board\]'` shows each run and how long it took.
 
+## End-of-day summary
+
+One tall picture, sent to the same ntfy topic (`NTFY_URL`) on weekdays at 16:45 Toronto time,
+after the 16:30 history rebuild:
+
+- portfolio value and the day's change, next to the S&P 500
+- market state: the bearish-to-bullish slider (S&P 500 and your sectors) and the VIX bands
+- total P&L over six months, with the change week by week
+- growth by sector over 1D, 1W, 1M, 3M, 6M and YTD, with the whole portfolio and the S&P 500 (SPY in C$)
+- the day's biggest gains and losses, what the board is asking, and earnings in the next two weeks
+
+Send one now, or look at it first:
+
+```bash
+curl -s -X POST http://localhost:5000/api/summary/run              # latest prices, build, send
+curl -s -X POST "http://localhost:5000/api/summary/run?notify=0"   # the same, without sending
+```
+
+In a browser on your network: `http://dashpi.local/api/summary/preview.png` (prices already on the Pi).
+
+If the day's closing prices are not in at 16:45 it tries again every ten minutes; at 17:45 it sends
+what there is and says so on the card. Holdings whose latest price is from an earlier day (a mutual
+fund's is published in the evening) are named under the header. It stays quiet on US market holidays.
+Trades you make that day appear in the next day's card: the Questrade sync runs at 18:00.
+
+In the sector table, % is the return on prices (time-weighted, so money you add is not growth) and $
+is what you made. They can differ in sign when you added money before a fall. Adds the board's rules
+hold back (C$0) are not listed as something to do.
+
+`SUMMARY_CARD=off` in `server/.env` stops the scheduled one; the command still works. Like the board
+alerts it shows your amounts to anyone who can read the topic.
+`journalctl -u investment-dashboard | grep '\[summary\]'` shows each run.
+Code: `server/services/summary.js` (when and what), `summary-numbers.js` (the maths), `summary-card.js` (the picture).
+
 ## Holdings for other programs on the Pi
 
 `GET /api/holdings` lists what the portfolio holds now: the latest day of the portfolio value

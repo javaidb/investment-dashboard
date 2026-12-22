@@ -170,11 +170,11 @@ async function send(msg) {
   const params = { title: msg.title, message: msg.body, priority: String(msg.priority || 3), tags: msg.tags || '' };
   if (link) { params.click = link; params.actions = `view, Open board, ${link}`; }
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
-  if (images && msg.card) {
+  if (images && (msg.card || msg.picture)) {
     try {
-      const png = renderPng(msg.card);
+      const png = msg.picture ? msg.picture() : renderPng(msg.card);
       await axios.put(url, png, {
-        params: { ...params, filename: 'board.png' },
+        params: { ...params, filename: msg.filename || 'board.png' },
         headers: { ...headers, 'Content-Type': 'image/png' },
         timeout: 30000, maxBodyLength: Infinity, maxContentLength: Infinity,
       });

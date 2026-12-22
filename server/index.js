@@ -118,6 +118,7 @@ app.use('/api/settings', settingsRoutes);
 app.use('/api/research', researchRoutes);
 app.use('/api/questrade', questradeRoutes);
 app.use('/api/board', require('./routes/board'));
+app.use('/api/summary', require('./routes/summary'));
 app.use('/api/holdings', require('./routes/holdings'));
 // Every tracked symbol (active, inactive, custom), and adding custom ones from other programs
 app.use('/api/watchlist', require('./routes/watchlist'));
@@ -508,6 +509,9 @@ app.listen(PORT, async () => {
   // The Add / Trim / Sell board, computed here so it no longer depends on
   // someone opening the Allocation page, and its phone alerts (NTFY_URL)
   require('./services/board-alerts').schedule(cron);
+
+  // The end-of-day summary card, after the 4:30pm rebuild above
+  require('./services/summary').schedule(cron);
 });
 
 module.exports = app; 
