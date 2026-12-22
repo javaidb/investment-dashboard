@@ -232,4 +232,17 @@ router.post('/insider/batch', async (req, res) => {
   res.json({ success: true, insiders });
 });
 
+/** { SYMBOL: mean target in CAD } for the symbols analysts cover, from the same day-long cache. */
+async function meanTargetsCAD(symbols) {
+  const usdCad = await getUSDtoCADRate();
+  const out = {};
+  await pLimit(symbols.filter(s => !KNOWN_CRYPTOS.has(s.toUpperCase())).map(symbol => async () => {
+    const data = await getTarget(symbol);
+    const cad = data && withCAD(data, usdCad).targetMeanCAD;
+    if (cad) out[symbol] = cad;
+  }), 4);
+  return out;
+}
+
 module.exports = router;
+module.exports.meanTargetsCAD = meanTargetsCAD;

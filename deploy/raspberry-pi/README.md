@@ -292,9 +292,14 @@ its size as a share of the position), otherwise `review`, `ready`, `wait` or `ho
 reason. Code: `server/services/suggest.js`. `board.stale` is true when the board is over 4.5 days
 old; then no trade is suggested.
 
-`watchlist` lists names you don't hold that are in a confirmed uptrend: symbols added to the
-watchlist, and positions you sold. Code: `server/services/watchlist-trends.js`. The 4:30pm
-rebuild now also refreshes prices for symbols you added.
+`range` on each holding is where its price is likely to be 60 sessions on (8 in 10), with a 1 in 10
+low on the way. Code: `server/services/risk-range.js`, which says how it was measured.
+
+`watchlistPicks` lists names you don't hold (added to the watchlist, or sold) that are on a roll and
+at most 60% above their 200-week average, or 20%+ off their high and improving. Each has its range, a
+position size at which its bad case costs the board's risk per trade (0.5% unless you changed it), and
+the chance of touching its target. Code: `server/services/watchlist-picks.js`. The 4:30pm rebuild also
+refreshes prices for symbols you added.
 
 The server's board holds back suggestions with a poor track record, as the Allocation page does.
 It uses the page's last AUDIT results, saved with the other settings: open the page once in the

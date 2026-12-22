@@ -3,7 +3,8 @@
  * else on the Pi that wants it: weight, P&L, moves over 1D/1W/1M/3M/YTD, distance from
  * the 50/200-day EMAs and the 50/200-week averages, RSI(14), distance from the 52-week
  * high, 3-month return against the S&P 500, whether its move is a real change or a blip
- * (trend-shift.js), and the broker(s) it is held at.
+ * (trend-shift.js), how far it is likely to travel over 60 sessions and a bad case
+ * (risk-range.js), and the broker(s) it is held at.
  *
  * Built from the same price series the Add/Trim board uses (buildPriceSeries: closes in
  * CAD, EMAs seeded from a simple average), and the board's RSI (technicalSnapshot), so
@@ -11,6 +12,7 @@
  */
 const { trendShift } = require('./trend-shift');
 const { suggest, readBoard } = require('./suggest');
+const { riskRange } = require('./risk-range');
 const { SECTOR_ETF_MAP } = require('../utils/market-data');
 
 const BENCHMARK = 'SPY';
@@ -133,6 +135,7 @@ async function computeTechnicals({ holdings, trades, seriesFor, rsiOf, sectorOf 
       rsi14: rsiOf(closes),
       fromHigh52wPct: (last.close / Math.max(...closes.slice(-252)) - 1) * 100,
       vsBenchmark3mPct: moves.m3 == null || benchMoves.m3 == null ? null : moves.m3 - benchMoves.m3,
+      range: riskRange(series),
       shift: shift && { ...shift, against: shift.checks.specific ? against.symbol : null },
     });
     const row = rows[rows.length - 1];

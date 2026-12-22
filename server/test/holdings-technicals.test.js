@@ -94,6 +94,7 @@ test('the route', async () => {
   app.use('/api/holdings', makeRouter(cache, {
     trades: () => [],
     watchlist: () => { if (broken) throw new Error('unreadable'); return { inactive: ['NOVA', 'OLDX'], custom: [] }; },
+    targets: () => ({}),
     series: () => ({ seriesFor: async () => series(300, 50, 0.001), rsiOf: () => 55 }),
   }));
   const server = app.listen(0);
@@ -103,10 +104,11 @@ test('the route', async () => {
     assert.strictEqual(body.asOf, '2026-12-09');
     assert.strictEqual(body.holdings[0].symbol, 'NOVA');
     assert.strictEqual(body.holdings[0].rsi14, 55);
-    assert.strictEqual(body.watchlist.checked, 1);        // NOVA is held, so only OLDX
+    assert.strictEqual(body.watchlistPicks.checked, 1);        // NOVA is held, so only OLDX
+    assert.ok(body.holdings[0].range.badPct < body.holdings[0].range.lowPct);
     broken = true;                                        // a bad watchlist never costs you the holdings
     const again = await (await fetch(`http://127.0.0.1:${server.address().port}/api/holdings/technicals`)).json();
-    assert.strictEqual(again.watchlist, null);
+    assert.strictEqual(again.watchlistPicks, null);
     assert.strictEqual(again.holdings.length, 1);
     const none = await fetch(`http://127.0.0.1:${server.address().port}/api/holdings/technicals?portfolio=nope`);
     assert.strictEqual(none.status, 404);
