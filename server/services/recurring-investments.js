@@ -129,9 +129,10 @@ function calculateContributionsClean(startDate, endDate, frequency, dayOfWeek, a
 }
 
 /**
- * Calculate total invested and related metrics for a recurring investment
+ * Calculate total invested and related metrics for a recurring investment.
+ * `history` also returns every purchase with its shares, and the daily prices.
  */
-async function calculateInvestmentMetrics(investment) {
+async function calculateInvestmentMetrics(investment, { history = false } = {}) {
   if (!investment.enabled) {
     return {
       ...investment,
@@ -185,6 +186,8 @@ async function calculateInvestmentMetrics(investment) {
   let currentPrice = 0;
   let currentValue = 0;
   let periodChanges = computePeriodChanges([]);
+  let prices = [];
+  const purchases = [];
 
   try {
     const purchaseDates   = [new Date(investment.initialDate), ...contributions.map(c => c.date)];
@@ -222,13 +225,17 @@ async function calculateInvestmentMetrics(investment) {
     // For each purchase, find the closest available price date and calculate shares
     const sortedDates = Object.keys(priceByDate).sort();
     periodChanges = computePeriodChanges(sortedDates.map(d => priceByDate[d]));
+    prices = sortedDates.map(date => ({ date, close: priceByDate[date] }));
     for (let i = 0; i < purchaseDates.length; i++) {
       const target = purchaseDates[i].toISOString().slice(0, 10);
       // Find closest date on or before target
       let closest = sortedDates.filter(d => d <= target).pop()
         ?? sortedDates[0];
       const price = priceByDate[closest];
-      if (price && price > 0) totalShares += purchaseAmounts[i] / price;
+      if (price && price > 0) {
+        totalShares += purchaseAmounts[i] / price;
+        purchases.push({ date: target, amount: purchaseAmounts[i], shares: purchaseAmounts[i] / price });
+      }
     }
 
     currentValue = totalShares * currentPrice;
@@ -253,6 +260,7 @@ async function calculateInvestmentMetrics(investment) {
     profitLoss,
     profitLossPercent,
     ...periodChanges,
+    ...(history ? { prices, purchases } : {}),
     contributions: contributions.map(c => ({
       date: c.date.toISOString().split('T')[0],
       amount: c.amount
@@ -264,13 +272,13 @@ async function calculateInvestmentMetrics(investment) {
 /**
  * Get all recurring investments with calculated metrics
  */
-async function getAllRecurringInvestments() {
+async function getAllRecurringInvestments(options = {}) {
   const config = await loadConfig();
   const investments = config.recurringInvestments || [];
 
   // Calculate metrics for each investment in parallel with error handling
   const investmentsWithMetrics = await Promise.allSettled(
-    investments.map(investment => calculateInvestmentMetrics(investment))
+    investments.map(investment => calculateInvestmentMetrics(investment, options))
   );
 
   // Filter out failed investments and log errors

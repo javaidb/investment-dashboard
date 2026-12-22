@@ -23,6 +23,9 @@ const STATE_FILE = path.join(DATA, 'summary-state.json');
 const BOARD_FILE = path.join(DATA, 'board-latest.json');
 const PORTFOLIO_FILE = path.join(DATA, 'portfolios.json');
 const OVERRIDES_KEY = 'portfolio-framework-positions-v2';
+const LIMITS_KEY = 'portfolio-framework-limits-v1'; // where the cash balance you enter in Rules is kept
+const FUND_SECTOR = 'Index Funds';
+const FUND_STALE_DAYS = 5;
 const EARNINGS_DAYS = 14;
 
 const readJson = (f, fallback) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return fallback; } };
@@ -46,6 +49,39 @@ function sectorLookup({ overrides = {}, seeds = {}, cached = () => null, types =
   };
 }
 
+// ── index funds ──────────────────────────────────────────────────────────────
+/**
+ * The recurring index funds are kept apart from the trades (services/recurring-investments.js).
+ * Turned into trades, one per purchase, they count in the balance, the P&L and the growth
+ * table exactly as a stock does. A fund whose prices did not load is held at what it cost.
+ */
+function fundTrades(investments, taken) {
+  const trades = [], prices = {}, missing = [];
+  for (const inv of investments || []) {
+    if (!inv.enabled) continue;                                        // the dashboard counts these as nothing too
+    if (!inv.contributions) { missing.push(inv.symbol); continue; }
+    // A fund you also trade keeps its own line: the dashboard adds the two together
+    const symbol = taken.has(inv.symbol) ? `${inv.symbol} (fund)` : inv.symbol;
+    const bought = inv.purchases?.length ? inv.purchases
+      : [{ date: inv.initialDate, amount: inv.initialAmount }, ...inv.contributions].map((c) => ({ ...c, shares: c.amount }));
+    for (const b of bought) if (b.amount > 0) trades.push({ symbol, date: b.date, action: 'buy', quantity: b.shares, price: b.amount / b.shares, total: b.amount, currency: 'CAD', type: 'f' });
+    prices[symbol] = inv.prices || [];
+  }
+  return { trades, prices, missing };
+}
+
+/** The balance by kind of asset, in a fixed order; kinds you do not hold are left out. */
+function balanceParts(ledger, { types, sectorOf, cash }) {
+  const sum = { Stocks: 0, ETFs: 0, 'Index funds': 0, Crypto: 0, Cash: cash?.balance || 0 };
+  for (const [symbol, x] of Object.entries(ledger.symbols)) {
+    const kind = types[symbol] === 'f' ? 'Index funds' : types[symbol] === 'c' ? 'Crypto'
+      : /XEQT|VOO|QQQ|IBIT/.test(symbol) || ['Broad Market', 'ETF'].includes(sectorOf(symbol)) ? 'ETFs' : 'Stocks';
+    sum[kind] += x.value[x.value.length - 1];
+  }
+  const total = Object.values(sum).reduce((a, b) => a + b, 0);
+  return { total, parts: Object.entries(sum).filter(([, v]) => v >= 1).map(([kind, value]) => ({ kind, value, pct: (value / total) * 100 })) };
+}
+
 // ── inputs ───────────────────────────────────────────────────────────────────
 /** Everything that touches a file, a cache or the network, so tests can stand in for it. */
 const live = {
@@ -57,10 +93,12 @@ const live = {
   seeds: () => { try { return require('./headless-board').loadEngine().portfolio.POSITION_SEEDS; } catch (e) { console.warn('[summary] position seeds not loaded:', e.message); return {}; } },
   cachedSector: (symbol) => require('../cache').get(symbol)?.sector,
   board: () => readJson(BOARD_FILE, null),
+  funds: async () => (await require('./recurring-investments').getAllRecurringInvestments({ history: true })).investments,
   api: (url, params) => axios.get(`http://127.0.0.1:${process.env.PORT || 5000}${url}`, { params, timeout: 180000 }).then((r) => r.data),
-  /** Re-fetch the last week of daily bars, so a bar saved while the market was open becomes the close. */
+  /** Re-fetch the last week of daily bars and exchange rates, so a bar saved while the market was open becomes the close. */
   refresh: async (symbols) => {
     const preloader = require('../historical-data-preloader');
+    const rates = require('../utils/currency').refreshRecentRates();
     const lastDate = localDay(new Date(Date.now() - 7 * 86400000));
     const failed = [];
     for (let i = 0; i < symbols.length; i += 5) {
@@ -69,6 +107,7 @@ const live = {
         if (!r.success) failed.push(symbol);
       }));
     }
+    await rates;
     if (failed.length) console.warn(`[summary] closing prices not refreshed for ${failed.join(', ')}`);
   },
   rebuilding: () => require('../historical-data-preloader').isPreloading,
@@ -101,7 +140,11 @@ function boardPart(snap, now) {
 async function buildSummary({ refresh = false, io = live } = {}) {
   const now = io.now();
   const portfolio = io.portfolio();
-  const trades = portfolio.trades || [];
+  const soft = (p, what) => Promise.resolve(p).catch((e) => { console.warn(`[summary] ${what} not available: ${e.message}`); return null; });
+  const own = portfolio.trades || [];
+  const investments = await soft(io.funds(), 'index funds');
+  const funds = fundTrades(investments, new Set(own.map((t) => t.symbol)));
+  const trades = [...own, ...funds.trades];
   if (!trades.length) return null;
   const types = {};
   for (const t of trades) types[t.symbol] = t.type === 'c' ? 'c' : types[t.symbol] || t.type || 's';
@@ -111,15 +154,14 @@ async function buildSummary({ refresh = false, io = live } = {}) {
     await io.refresh([...new Set(['SPY', '^VIX', ...held])]);
   }
 
-  const soft = (p, what) => Promise.resolve(p).catch((e) => { console.warn(`[summary] ${what} not available: ${e.message}`); return null; });
   const spy = await io.series('SPY', 's');
   const prices = {};
-  for (const symbol of Object.keys(types)) prices[symbol] = (await io.series(symbol, types[symbol])).filter((p) => p.close > 0);
+  for (const symbol of Object.keys(types)) prices[symbol] = (funds.prices[symbol] || await io.series(symbol, types[symbol])).filter((p) => p.close > 0);
 
   const today = localDay(now);
   // The last day the market traded; without the index, the newest day any stock has a price for
   const newest = (list) => (list.length ? list[list.length - 1].date : '');
-  const asOf = newest(spy) || Object.keys(types).filter((s) => types[s] !== 'c').map((s) => newest(prices[s])).sort().pop();
+  const asOf = newest(spy) || Object.keys(types).filter((s) => types[s] === 's').map((s) => newest(prices[s])).sort().pop();
   if (!asOf) return null;
 
   const first = trades.map((t) => new Date(t.date)).sort((a, b) => a - b)[0];
@@ -132,13 +174,21 @@ async function buildSummary({ refresh = false, io = live } = {}) {
     soft(io.api('/api/market/regime', { fresh: 1 }), 'market state'),
     soft(io.api('/api/earnings/upcoming'), 'earnings dates'),
   ]);
-  const sectorOf = sectorLookup({ overrides: settings?.[OVERRIDES_KEY] || {}, seeds: io.seeds(), cached: io.cachedSector, types });
+  const yourSector = sectorLookup({ overrides: settings?.[OVERRIDES_KEY] || {}, seeds: io.seeds(), cached: io.cachedSector, types });
+  const sectorOf = (symbol) => (types[symbol] === 'f' ? FUND_SECTOR : yourSector(symbol));
+  const entered = settings?.[LIMITS_KEY]?.cash;
+  const cash = entered?.balanceCAD > 0 ? { balance: entered.balanceCAD, asOf: entered.asOf || null } : null;
 
   const all = N.combine(ledger, Object.keys(ledger.symbols));
   const held = Object.entries(ledger.symbols).filter(([, x]) => x.shares > 0 && x.value[x.value.length - 1] >= 1);
   const unpriced = held.filter(([, x]) => !x.lastPriceDate).map(([s]) => s);
   // Crypto trades on days stocks do not, so a coin's date says nothing about the close
-  const late = held.filter(([s, x]) => x.lastPriceDate && x.lastPriceDate < asOf && types[s] !== 'c').map(([s]) => s);
+  const late = held.filter(([s, x]) => x.lastPriceDate && x.lastPriceDate < asOf && types[s] === 's').map(([s]) => s);
+  // A fund's price is published in the evening, so at the close the newest is normally
+  // yesterday's: said beside the balance, and only a warning once it is days old
+  const fundDates = held.filter(([s, x]) => types[s] === 'f' && x.lastPriceDate).map(([, x]) => x.lastPriceDate).sort();
+  const waiting = new Set(held.filter(([s, x]) => types[s] === 'f' && !(x.lastPriceDate >= asOf)).map(([s]) => s));
+  late.push(...held.filter(([s, x]) => types[s] === 'f' && x.lastPriceDate && (Date.parse(asOf) - Date.parse(x.lastPriceDate)) / 86400000 > FUND_STALE_DAYS).map(([s]) => s));
   const list = (names) => (names.length > 6 ? `${names.slice(0, 6).join(', ')} and ${names.length - 6} more` : names.join(', '));
   const closed = asOf === today && minutes(now) >= MARKET_CLOSE_MINUTES;
   const isToday = asOf === today;
@@ -146,6 +196,13 @@ async function buildSummary({ refresh = false, io = live } = {}) {
   if (!isToday && sessionStarted(now)) notes.push(`No prices for today yet: this is ${shortDay(asOf)}`);
   if (late.length) notes.push(`Latest price is from an earlier day: ${list(late)}`);
   if (unpriced.length) notes.push(`No price found, counted at cost: ${list(unpriced)}`);
+  if (!investments) notes.push('Index funds could not be loaded and are not included');
+  if (funds.missing.length) notes.push(`Not included, could not be loaded: ${list(funds.missing)}`);
+
+  const sectors = N.sectorRows(ledger, sectorOf);
+  // No price for the day yet is not a flat day
+  for (const r of sectors) if (r.name === FUND_SECTOR && waiting.size) r.horizons.d1 = null;
+  const balance = balanceParts(ledger, { types, sectorOf, cash });
 
   return {
     asOf,
@@ -157,11 +214,12 @@ async function buildSummary({ refresh = false, io = live } = {}) {
     footer: closed || !isToday ? `Closing prices of ${shortDay(asOf)}` : 'Prices so far today, not the close',
     notes,
     value: all.value[all.value.length - 1],
+    balance: { ...balance, cashAsOf: cash?.asOf || null, fundsAsOf: fundDates[0] || null },
     portfolio: N.horizonsOf(ledger, all),
     index: spy.length ? N.indexHorizons(spy, ledger.days) : null,
     pnl: N.pnlSeries(ledger, all),
-    sectors: N.sectorRows(ledger, sectorOf),
-    movers: N.movers(ledger),
+    sectors,
+    movers: N.movers(ledger, { skip: waiting }),
     market: regime?.success && regime.market ? regime.market : null,
     board: boardPart(io.board(), now),
     earnings: earnings?.success
@@ -175,7 +233,8 @@ async function buildSummary({ refresh = false, io = live } = {}) {
 /** The same story in a few plain lines: what the lock screen shows, and all there is if the picture fails. */
 function message(s) {
   const d = s.portfolio.d1;
-  const lines = [`C$${Math.round(s.value).toLocaleString('en-CA')}${s.index?.d1 ? ` · S&P 500 ${card.pct(s.index.d1.pct)}` : ''}`];
+  const lines = [`Total balance C$${Math.round(s.balance.total).toLocaleString('en-CA')}${s.index?.d1 ? ` · S&P 500 ${card.pct(s.index.d1.pct)}` : ''}`];
+  if (s.balance.parts.length > 1) lines.push(s.balance.parts.map((p) => `${p.kind} ${card.short(p.value).replace('+', '')}`).join(' · '));
   if (s.pnl.length > 1) {
     const last = s.pnl[s.pnl.length - 1].pnl;
     lines.push(`Total P&L ${card.cad(last)} · ${card.cad(last - s.pnl[0].pnl)} in 6 months`);
@@ -248,4 +307,4 @@ function schedule(cron) {
   console.log('⏰ End-of-day summary: weekdays 16:45 (Toronto), to ntfy');
 }
 
-module.exports = { buildSummary, message, run, runScheduled, schedule, sectorLookup, boardPart };
+module.exports = { buildSummary, message, run, runScheduled, schedule, sectorLookup, boardPart, fundTrades, balanceParts };

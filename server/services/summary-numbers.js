@@ -201,10 +201,10 @@ function sectorRows(ledger, sectorOf) {
   return rows;
 }
 
-/** Today's biggest gains and losses in C$, and how many holdings rose. */
-function movers(ledger, n = 3) {
+/** Today's biggest gains and losses in C$, and how many holdings rose. `skip`: not priced for today. */
+function movers(ledger, { n = 3, skip = new Set() } = {}) {
   const i = ledger.days.length - 1;
-  const all = Object.entries(ledger.symbols).map(([symbol, x]) => ({ symbol, pnl: x.pnl[i], held: x.value[i] >= 1 }));
+  const all = Object.entries(ledger.symbols).filter(([s]) => !skip.has(s)).map(([symbol, x]) => ({ symbol, pnl: x.pnl[i], held: x.value[i] >= 1 }));
   const held = all.filter((m) => m.held);
   return {
     up: all.filter((m) => m.pnl >= 0.5).sort((a, b) => b.pnl - a.pnl).slice(0, n),

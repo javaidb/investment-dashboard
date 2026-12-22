@@ -204,7 +204,8 @@ two evening alerts; turn it off with `sudo systemctl disable --now dashpi-board.
 One tall picture, sent to the same ntfy topic (`NTFY_URL`) on weekdays at 16:45 Toronto time,
 after the 16:30 history rebuild:
 
-- portfolio value and the day's change, next to the S&P 500
+- total balance and the day's change, next to the S&P 500, then what it is made of: stocks, ETFs,
+  index funds, crypto and cash
 - market state: the bearish-to-bullish slider (S&P 500 and your sectors) and the VIX bands
 - total P&L over six months, with the change week by week
 - growth by sector over 1D, 1W, 1M, 3M, 6M and YTD, with the whole portfolio and the S&P 500 (SPY in C$)
@@ -220,9 +221,13 @@ curl -s -X POST "http://localhost:5000/api/summary/run?notify=0"   # the same, w
 In a browser on your network: `http://dashpi.local/api/summary/preview.png` (prices already on the Pi).
 
 If the day's closing prices are not in at 16:45 it tries again every ten minutes; at 17:45 it sends
-what there is and says so on the card. Holdings whose latest price is from an earlier day (a mutual
-fund's is published in the evening) are named under the header. It stays quiet on US market holidays.
+what there is and says so on the card. Holdings whose latest price is from an earlier day are named under the header. It stays quiet on US market holidays.
 Trades you make that day appear in the next day's card: the Questrade sync runs at 18:00.
+
+The balance is your trades plus the recurring index funds, as in the dashboard's Total Portfolio, plus
+the cash you entered under Rules on the Allocation page (with the date you entered it; nothing is read
+from the broker). Index funds are priced in the evening, so at the close they are at the previous day's
+price, dated on the card, and their 1D cell is blank.
 
 In the sector table, % is the return on prices (time-weighted, so money you add is not growth) and $
 is what you made. They can differ in sign when you added money before a fall. Adds the board's rules

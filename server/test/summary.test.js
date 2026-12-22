@@ -137,13 +137,19 @@ function standIn({ now = new Date(2026, 11, 22, 16, 45), lastBar = '2026-12-22',
     seeds: () => ({ AAA: { sector: 'Tech' }, 'BB&B.TO': { sector: 'Food & Drink <new>' } }),
     cachedSector: () => null,
     board: () => null,
+    // $1,000 at 10, then $100 at 11: 109.09 units, now 12; the newest price is yesterday's
+    funds: async () => { if (fail) throw new Error('down'); return [{
+      symbol: 'IDX100', enabled: true, initialDate: '2026-06-01', initialAmount: 1000, contributions: [{ date: '2026-09-01', amount: 100 }],
+      purchases: [{ date: '2026-06-01', amount: 1000, shares: 100 }, { date: '2026-09-01', amount: 100, shares: 100 / 11 }],
+      prices: closes('2026-06-01', '2026-12-21', (d) => (d < '2026-09-01' ? 10 : d < '2026-12-01' ? 11 : 12)),
+    }, { symbol: 'OFF1', enabled: false, initialAmount: 500 }]; },
     refresh: async (symbols) => { calls.refreshed = symbols; },
     rebuilding: () => false,
     api: async (url) => {
       if (fail) throw new Error('down');
       if (url === '/api/market/regime') return { success: true, market: MARKET };
       if (url === '/api/earnings/upcoming') return { success: true, earnings: [{ symbol: 'AAA', daysUntil: 2, isActive: true }, { symbol: 'ZZZ', daysUntil: 1, isActive: false }] };
-      return {};
+      return { 'portfolio-framework-limits-v1': { cash: { balanceCAD: 750, asOf: '2026-12-01' } } };
     },
   };
 }
@@ -166,6 +172,35 @@ test('built after the close: today\'s numbers, a late price named, names safe to
   assert.match(m.body, /Leaning bullish · VIX 17\.4 Normal/);
 });
 
+test('total balance: trades, index funds, crypto and the cash you entered, each counted once', async () => {
+  const io = standIn();
+  const base = io.portfolio(), series = io.series;
+  io.portfolio = () => ({ ...base, trades: [...base.trades, trade('BTC', '2026-11-02', 'buy', 2, 40, { type: 'c' }), trade('XEQT.TO', '2026-11-02', 'buy', 1, 30)] });
+  io.series = async (s) => ({ BTC: closes('2026-11-02', '2026-12-22', () => 50), 'XEQT.TO': closes('2026-11-02', '2026-12-22', () => 33) })[s] || series(s);
+  const s = await S.buildSummary({ io });
+  const part = Object.fromEntries(s.balance.parts.map((p) => [p.kind, p.value]));
+  near(part['Index funds'], (100 + 100 / 11) * 12);
+  near(part.Crypto, 100); near(part.ETFs, 33); near(part.Cash, 750);
+  near(s.balance.total, s.value + 750, 'investments plus cash');
+  near(s.balance.parts.reduce((x, p) => x + p.pct, 0), 100);
+  // The fund's gain is in the P&L, and its row waits for tonight's price rather than reading 0%
+  const row = s.sectors.find((r) => r.name === 'Index Funds');
+  near(row.horizons.m6.pnl, 100 * (11 - 10) + (100 + 100 / 11) * 1);
+  assert.strictEqual(row.horizons.d1, null);
+  assert.strictEqual(s.balance.fundsAsOf, '2026-12-21');
+  assert.doesNotMatch(s.notes.join(), /IDX100/);
+  assert.match(S.message(s).body, /^Total balance C\$/);
+});
+
+test('a fund that is also traded keeps both, and one without prices is held at cost', async () => {
+  const f = S.fundTrades([{ symbol: 'A', enabled: true, initialDate: '2026-12-01', initialAmount: 300, contributions: [{ date: '2026-12-08', amount: 50 }], purchases: [], prices: [] },
+    { symbol: 'B', enabled: true, error: 'Failed to fetch data' }], new Set(['A']));
+  assert.deepStrictEqual(f.missing, ['B']);
+  const l = ledgerOf([trade('A', '2026-12-01', 'buy', 1, 100), ...f.trades], { A: closes('2026-12-01', '2026-12-22', () => 100), ...f.prices }, '2026-12-22');
+  near(l.symbols.A.value.at(-1), 100);
+  near(l.symbols['A (fund)'].value.at(-1), 350);
+});
+
 test('still draws when the market, earnings and board are all missing, and on a brand-new portfolio', async () => {
   const io = standIn({ fail: true });
   const s = await S.buildSummary({ io });
@@ -173,6 +208,7 @@ test('still draws when the market, earnings and board are all missing, and on a 
   assert.strictEqual(s.market, null);
   assert.ok(isPng(renderPng(s)));
   io.portfolio = () => ({ trades: [trade('AAA', '2026-12-21', 'buy', 1, 100)], holdings: [] });
+  io.funds = async () => [];
   const fresh = await S.buildSummary({ io });
   assert.doesNotMatch(renderSvg(fresh), /NaN|undefined|Infinity/);
   io.portfolio = () => ({});

@@ -139,7 +139,12 @@ async function ensureDailyRates(startDate) {
   // Throttle re-fetch attempts; existing data remains usable in the meantime
   if (Date.now() - lastDailyFetchAttempt < DAILY_FETCH_RETRY_MS) return;
   lastDailyFetchAttempt = Date.now();
+  await fetchDailyRates(startDate);
+}
 
+/** Fetch the daily closes from startDate to now into the store; a day already there takes the newer figure. */
+async function fetchDailyRates(startDate) {
+  const s = getStore();
   try {
     const period1 = Math.floor((startDate.getTime() - 5 * 24 * 60 * 60 * 1000) / 1000);
     const response = await axios.get('https://query1.finance.yahoo.com/v8/finance/chart/CAD=X', {
@@ -155,16 +160,17 @@ async function ensureDailyRates(startDate) {
     const result = response.data?.chart?.result?.[0];
     const timestamps = result?.timestamp || [];
     const closes = result?.indicators?.quote?.[0]?.close || [];
-    let added = 0;
+    let added = 0, changed = 0;
     for (let i = 0; i < timestamps.length; i++) {
       const close = closes[i];
       if (close == null || !(close > 0)) continue;
       const dateStr = dayString(new Date(timestamps[i] * 1000));
       if (s.daily[dateStr] === undefined) added++;
+      else if (s.daily[dateStr] !== close) changed++;
       s.daily[dateStr] = close;
     }
     sortedDailyDates = null;
-    if (added > 0) {
+    if (added + changed > 0) {
       saveStore();
     }
     console.log(`💱 USD/CAD daily history updated: ${added} new rates, ${Object.keys(s.daily).length} total`);
@@ -172,6 +178,13 @@ async function ensureDailyRates(startDate) {
     console.warn(`⚠️ Could not fetch USD/CAD daily history: ${error.message} — falling back to nearest known rates`);
   }
 }
+
+/**
+ * Bring the last days' rates up to now. Otherwise they are only topped up once the newest is
+ * four days old, so a daily change in CAD would miss the currency's move and then show several
+ * days of it at once.
+ */
+const refreshRecentRates = () => fetchDailyRates(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
 
 /**
  * Per-date USD→CAD lookup for historical conversions.
@@ -218,6 +231,7 @@ function needsUsdToCadConversion(symbol, assetType) {
 module.exports = {
   getUSDtoCADRate,
   getDailyRates,
+  refreshRecentRates,
   needsUsdToCadConversion,
   BOOTSTRAP_FALLBACK_RATE
 };

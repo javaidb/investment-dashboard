@@ -47,6 +47,9 @@ const VIX_EDGES = [10, 16, 20, 30, 40, 50];
 const VIX_BANDS = [['Calm', '#22c55e'], ['Normal', '#a3e635'], ['Elevated', '#eab308'], ['Fear', '#ef4444'], ['Panic', '#b91c1c']];
 const vixBand = (v) => { let i = 0; while (i < 4 && v >= VIX_EDGES[i + 1]) i++; return i; };
 
+// Kinds of asset, one fixed colour each; none is the green or red that means gain or loss
+const KIND = { Stocks: '#3987e5', ETFs: '#c98500', 'Index funds': '#9085e9', Crypto: '#d95926', Cash: '#64748b' };
+
 const SHORT_SECTOR = { 'Financial Services': 'Financials', Telecommunications: 'Telecom', 'Consumer Cyclical': 'Consumer Cyc.', 'Consumer Defensive': 'Consumer Def.', 'Alternative Investments': 'Alternatives', Cryptocurrency: 'Crypto' };
 // |return| that gets the strongest colour, per column: 3% is a big day and a dull year
 const HEAT_LIMIT = { d1: 1.5, w1: 3, m1: 7, m3: 12, m6: 18, ytd: 25 };
@@ -58,12 +61,32 @@ const heading = (y, title, right, x = LEFT, end = RIGHT) => T(x, y + 40, title, 
 function header(s, y) {
   let b = T(PAD, y + 22, s.kicker, { size: 20, w: 700, fill: C.accent, ls: 3 }) + T(W - PAD, y + 22, s.when, { size: 20, fill: C.sub, a: 'end' });
   const d = s.portfolio.d1, m = s.index?.d1;
-  b += T(PAD, y + 98, `C$${Math.round(s.value).toLocaleString('en-CA')}`, { size: 62, w: 700 });
-  if (d) b += T(W - PAD, y + 76, `${cad(d.pnl)}  ${pct(d.pct, 2)}`, { size: 36, w: 700, fill: tone(Math.round(d.pnl)), a: 'end' });
-  b += T(W - PAD, y + 108, [s.dayLabel, m ? `S&P 500 ${pct(m.pct, 2)}` : null].filter(Boolean).join('  ·  '), { size: 21, fill: C.sub, a: 'end' });
-  y += 134;
+  b += T(PAD, y + 60, 'Total balance', { size: 21, fill: C.sub }) + T(PAD, y + 122, `C$${Math.round(s.balance.total).toLocaleString('en-CA')}`, { size: 62, w: 700 });
+  if (d) b += T(W - PAD, y + 88, `${cad(d.pnl)}  ${pct(d.pct, 2)}`, { size: 36, w: 700, fill: tone(Math.round(d.pnl)), a: 'end' });
+  b += T(W - PAD, y + 122, [s.dayLabel, m ? `S&P 500 ${pct(m.pct, 2)}` : null].filter(Boolean).join('  ·  '), { size: 21, fill: C.sub, a: 'end' });
+  y += 150;
   for (const note of s.notes || []) { b += T(PAD, y + 6, fit(note, W - 2 * PAD, 19), { size: 19, fill: C.warn }); y += 30; }
   return { b, y };
+}
+
+/** What the balance is made of: one bar, and each kind's amount and share under it. */
+function balancePanel(balance, y) {
+  const { parts, total } = balance, h = 178, w = RIGHT - LEFT;
+  let b = panel(y, h), x = LEFT;
+  parts.forEach((p) => {
+    const seg = (p.value / total) * w;
+    b += R(x, y + 26, Math.max(3, seg - 3), 18, KIND[p.kind], 4);
+    x += seg;
+  });
+  const cw = w / Math.max(parts.length, 4);
+  parts.forEach((p, i) => {
+    const cx = LEFT + i * cw;
+    const date = p.kind === 'Index funds' ? balance.fundsAsOf : p.kind === 'Cash' ? balance.cashAsOf : null;
+    b += R(cx, y + 66, 14, 14, KIND[p.kind], 4) + T(cx + 22, y + 79, p.kind, { size: 19, fill: C.sub })
+      + T(cx, y + 114, `$${Math.round(p.value).toLocaleString('en-CA')}`, { size: 25, w: 700 })
+      + T(cx, y + 146, `${p.pct < 1 ? '<1' : p.pct.toFixed(0)}%${date ? ` · ${dayName(date)}` : ''}`, { size: 18, fill: C.dim });
+  });
+  return { b, y: y + h + 18 };
 }
 
 function marketPanel(market, y) {
@@ -184,12 +207,12 @@ function sectorPanel(s, y) {
   };
   let ry = y + 94;
   for (const r of s.sectors) {
-    row(SHORT_SECTOR[r.name] || r.name, r.value > 0 ? `${r.weightPct < 1 ? '<1' : r.weightPct.toFixed(0)}% of portfolio` : 'no longer held', r.horizons, ry);
+    row(SHORT_SECTOR[r.name] || r.name, r.value > 0 ? `${r.weightPct < 1 ? '<1' : r.weightPct.toFixed(0)}% of investments` : 'no longer held', r.horizons, ry);
     ry += rh;
   }
   b += R(LEFT, ry + 7, RIGHT - LEFT, 1, C.sub, 0, 'opacity=".5"');
   ry += 14;
-  row('Portfolio', 'all sectors', s.portfolio, ry); ry += rh;
+  row('Portfolio', 'all investments', s.portfolio, ry); ry += rh;
   if (s.index) row('S&P 500', 'SPY, in C$', s.index, ry);
   return { b, y: y + h + 18 };
 }
@@ -236,7 +259,7 @@ function renderSvg(s) {
   let body = `<defs><linearGradient id="mk"><stop offset="0" stop-color="${C.down}"/><stop offset=".42" stop-color="#2a3347"/><stop offset=".58" stop-color="#2a3347"/><stop offset="1" stop-color="${C.up}"/></linearGradient>`
     + `${grad('ar', C.accent, 0.38, 0)}${grad('arDown', C.accent, 0, 0.38)}</defs>`;
   let y = PAD;
-  for (const part of [(q) => header(s, q), (q) => marketPanel(s.market, q), (q) => pnlPanel(s.pnl, q), (q) => sectorPanel(s, q), (q) => bottomPanels(s, q)]) {
+  for (const part of [(q) => header(s, q), (q) => balancePanel(s.balance, q), (q) => marketPanel(s.market, q), (q) => pnlPanel(s.pnl, q), (q) => sectorPanel(s, q), (q) => bottomPanels(s, q)]) {
     const r = part(y);
     body += r.b; y = r.y;
   }
