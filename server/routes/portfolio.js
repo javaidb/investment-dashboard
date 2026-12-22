@@ -5604,3 +5604,8 @@ module.exports.cacheStockPricesFromHoldings = cacheStockPricesFromHoldings;
 module.exports.processUploadedFiles = processUploadedFiles;
 module.exports.processUploadedFilesCore = processUploadedFilesCore;
 module.exports.processQuestradeRow = processQuestradeRow;
+/** The account each trade belongs to, for the summary card: reads the uploads once, then answers per trade. */
+module.exports.accountLookup = () => {
+  const lookup = buildAccountTypeLookup();
+  return (trade) => getAccountTypeFromTrade(trade, lookup);
+};

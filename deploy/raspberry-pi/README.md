@@ -209,7 +209,11 @@ after the 16:30 history rebuild:
 - market state: the bearish-to-bullish slider (S&P 500 and your sectors) and the VIX bands
 - total P&L over six months, with the change week by week
 - growth by sector over 1D, 1W, 1M, 3M, 6M and YTD, with the whole portfolio and the S&P 500 (SPY in C$)
-- the day's biggest gains and losses, what the board is asking, and earnings in the next two weeks
+- the five largest positions against your limits, and any sector over its own
+- each account: value, today and this year
+- the day's biggest gains and losses, with a headline for up to two of them
+- money in: what you put in over 7 and 30 days, beside what the market did
+- what the board is asking, and earnings in the next two weeks
 
 Send one now, or look at it first:
 
@@ -228,6 +232,17 @@ The balance is your trades plus the recurring index funds, as in the dashboard's
 the cash you entered under Rules on the Allocation page (with the date you entered it; nothing is read
 from the broker). Index funds are priced in the evening, so at the close they are at the previous day's
 price, dated on the card, and their 1D cell is blank.
+
+Positions are measured as on the Targets page: a share of the sleeve, without crypto, the recurring
+index funds and the ETFs marked as outside it. The line on each bar is the limit in Rules. Amber is over
+the position's own limit, red is over the ceiling for any one stock.
+
+Accounts come from your uploads, as on the Allocation page: crypto from an exchange counts as Non-Reg, and
+an index fund in several accounts is shared evenly between them. Cash is left out, since it is typed in
+as one number. Money in is buys less sales, so buying with cash already in the account counts.
+
+Headlines come from Yahoo Finance (it is asked by ticker only), and are shown only when they open with
+the company's name and came out since the previous close. They are what was written, not necessarily why it moved.
 
 In the sector table, % is the return on prices (time-weighted, so money you add is not growth) and $
 is what you made. They can differ in sign when you added money before a fall. Adds the board's rules

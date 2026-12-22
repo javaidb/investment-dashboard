@@ -1,7 +1,7 @@
 /**
  * The end-of-day summary as one tall picture for the phone: portfolio value,
- * the market gauges, total P&L over six months, growth by sector, today's
- * movers and what the board is asking. Same drawing method as board-card.js
+ * the market gauges, total P&L over six months, growth by sector, the largest
+ * positions, each account, today's movers, money in and what the board is asking. Same drawing method as board-card.js
  * (SVG in the dashboard's colours, rasterised with resvg).
  *
  * Input is the object summary.js builds; any part it could not get is null and
@@ -217,22 +217,108 @@ function sectorPanel(s, y) {
   return { b, y: y + h + 18 };
 }
 
-function bottomPanels(s, y) {
-  const h = 312, w = (W - 2 * PAD - 18) / 2, x2 = PAD + w + 18;
-  let b = panel(y, h, PAD, w) + panel(y, h, x2, w);
-  // Today's movers
-  b += heading(y, s.moversTitle);
-  const colW = (w - 2 * IN - 32) / 2, mid = LEFT + colW + 32;
+// Two panels side by side
+const HALF = (W - 2 * PAD - 18) / 2;
+const X2 = PAD + HALF + 18;
+
+/** The largest holdings against your limits, and any sector over its own. */
+function concentrationPanel(c, y, h) {
+  const end = PAD + HALF - IN, w = end - LEFT;
+  let b = panel(y, h, PAD, HALF) + heading(y, 'LARGEST POSITIONS', '% of sleeve', LEFT, end);
+  if (!c) return b + T(LEFT, y + 90, 'No stocks held', { size: 20, fill: C.dim });
+  const bx = LEFT + 118, bw = w - 118 - 148;
+  const scale = Math.max(...c.top.map((p) => Math.max(p.pct, p.limit || 0))) * 1.05;
+  c.top.forEach((p, i) => {
+    const q = y + 86 + i * 38, fill = p.over === 'ceiling' ? C.down : p.over ? C.warn : KIND.Stocks;
+    b += T(LEFT, q, fit(p.symbol, 112, 20, true), { size: 20, w: 700 })
+      + R(bx, q - 13, bw, 12, C.flat, 4) + R(bx, q - 13, Math.max(3, (p.pct / scale) * bw), 12, fill, 4);
+    if (p.limit != null) b += R(bx + (p.limit / scale) * bw - 1.5, q - 18, 3, 22, C.text);
+    b += T(end - 74, q, `${p.pct.toFixed(1)}%`, { size: 20, w: 700, a: 'end' })
+      + T(end, q, p.limit == null ? 'no limit' : `max ${Number(p.limit.toFixed(1))}`, { size: 16, fill: p.over ? fill : C.dim, a: 'end' });
+  });
+  const count = !c.limitsKnown ? 'Your limits could not be read' : c.overCount ? `${c.overCount} of ${c.held} over the limit` : `None of ${c.held} over the limit`;
+  const sectors = c.sectors.map((x) => `${SHORT_SECTOR[x.name] || x.name} ${x.pct.toFixed(0)}% (max ${x.cap})`);
+  const shown = sectors[0] + (sectors.length > 1 ? ` +${sectors.length - 1} more` : '');
+  b += T(LEFT, y + h - 56, count, { size: 19, fill: c.overCount ? C.warn : C.sub });
+  if (c.limitsKnown) b += T(LEFT, y + h - 28, fit(sectors.length ? `Over: ${shown}` : 'No sector over its limit', w, 18), { size: 18, fill: sectors.length ? C.warn : C.sub });
+  return b;
+}
+
+/** Each account's investments: value, share, today and this year. */
+function accountsPanel(rows, y, h) {
+  const x = X2 + IN, end = X2 + HALF - IN;
+  let b = panel(y, h, X2, HALF) + heading(y, 'BY ACCOUNT', 'without cash', x, end);
+  if (!rows?.length) return b + T(x, y + 90, 'Accounts could not be read', { size: 20, fill: C.dim });
+  const c1 = end - 128;
+  b += T(c1, y + 74, 'today', { size: 17, fill: C.dim, a: 'end' }) + T(end, y + 74, 'YTD', { size: 17, fill: C.dim, a: 'end' });
+  const step = Math.min(62, (h - 100) / rows.length);
+  rows.forEach((r, i) => {
+    const q = y + 106 + i * step, { d1, ytd } = r.horizons;
+    b += T(x, q, fit(r.name, 190, 20, true), { size: 20, w: 700 })
+      + T(x, q + 24, `$${Math.round(r.value).toLocaleString('en-CA')} · ${r.weightPct < 1 ? '<1' : r.weightPct.toFixed(0)}%`, { size: 17, fill: C.sub });
+    b += T(c1, q, d1 ? short(d1.pnl) : '–', { size: 20, w: 700, fill: d1 ? tone(Math.round(d1.pnl)) : C.dim, a: 'end' })
+      + (d1 ? T(c1, q + 24, pct(d1.pct), { size: 17, fill: C.sub, a: 'end' }) : '');
+    b += T(end, q, ytd ? short(ytd.pnl) : '–', { size: 20, w: 700, fill: ytd ? tone(Math.round(ytd.pnl)) : C.dim, a: 'end' })
+      + (ytd ? T(end, q + 24, pct(ytd.pct), { size: 17, fill: C.sub, a: 'end' }) : '');
+  });
+  return b;
+}
+
+function positionPanels(s, y) {
+  const h = 340;
+  return { b: concentrationPanel(s.concentration, y, h) + accountsPanel(s.accounts, y, h), y: y + h + 18 };
+}
+
+/** The day's biggest gains and losses, and what was written about them. */
+function moversPanel(s, y) {
+  const heads = s.headlines || [], rows = Math.max(s.movers.up.length, s.movers.down.length, 1);
+  const top = 90 + (rows - 1) * 42, h = top + 28 + (heads.length ? 22 + heads.length * 60 : 0);
+  let b = panel(y, h) + heading(y, s.moversTitle, `${s.movers.rose} of ${s.movers.held} holdings up`);
+  const colW = (RIGHT - LEFT - 56) / 2;
   const col = (list, x, none) => {
     if (!list.length) b += T(x, y + 90, none, { size: 20, fill: C.dim });
     list.forEach((m, i) => {
-      b += T(x, y + 90 + i * 42, fit(m.symbol, colW - 92, 21, true), { size: 21, w: 700 })
-        + T(x + colW, y + 90 + i * 42, Math.abs(m.pnl) >= 9999.5 ? short(m.pnl) : cad(m.pnl), { size: 21, w: 700, fill: tone(m.pnl), a: 'end' });
+      const q = y + 90 + i * 42;
+      b += T(x, q, fit(m.symbol, colW - 250, 21, true), { size: 21, w: 700 })
+        + T(x + colW - 120, q, m.pct == null ? '' : pct(m.pct), { size: 21, w: 700, fill: tone(m.pnl), a: 'end' })
+        + T(x + colW, q, Math.abs(m.pnl) >= 9999.5 ? short(m.pnl) : cad(m.pnl), { size: 21, fill: C.text, a: 'end' });
     });
   };
   col(s.movers.up, LEFT, 'No gains');
-  col(s.movers.down, mid, 'No losses');
-  b += T(LEFT, y + h - 32, `${s.movers.rose} of ${s.movers.held} holdings up`, { size: 19, fill: C.sub });
+  col(s.movers.down, LEFT + colW + 56, 'No losses');
+  if (heads.length) {
+    b += R(LEFT, y + top + 22, RIGHT - LEFT, 1, C.border);
+    heads.forEach((n, i) => {
+      const q = y + top + 54 + i * 60;
+      b += T(LEFT, q, fit(n.title, RIGHT - LEFT, 19), { size: 19 })
+        + T(LEFT, q + 25, `${n.symbol} in the news${n.publisher ? ` · ${n.publisher}` : ''}`, { size: 16, fill: C.dim });
+    });
+  }
+  return { b, y: y + h + 18 };
+}
+
+/** What you put in, beside what the market did: together they are the change in value. */
+function moneyInPanel(windows, y, h) {
+  const end = PAD + HALF - IN, c2 = end, c1 = end - 128;
+  let b = panel(y, h, PAD, HALF) + heading(y, 'MONEY IN') + T(c1, y + 40, '7 days', { size: 19, fill: C.dim, a: 'end' }) + T(c2, y + 40, '30 days', { size: 19, fill: C.dim, a: 'end' });
+  const row = (label, get, q, o = {}) => {
+    b += T(LEFT, q, label, { size: o.size || 19, w: o.w, fill: o.fill || C.sub });
+    [c1, c2].forEach((x, i) => { const v = get(windows[i]); b += T(x, q, short(v), { size: o.size || 19, w: o.w, fill: o.tone ? tone(Math.round(v)) : C.text, a: 'end' }); });
+  };
+  row('Bought', (m) => m.bought, y + 88);
+  row('Index funds', (m) => m.funds, y + 122);
+  row('Sold', (m) => -m.sold, y + 156);
+  b += R(LEFT, y + 174, end - LEFT, 1, C.border);
+  row('You put in', (m) => m.net, y + 206, { size: 21, w: 700, fill: C.text });
+  row('Growth', (m) => m.growth, y + 240, { size: 21, w: 700, fill: C.text, tone: true });
+  b += R(LEFT, y + 256, end - LEFT, 1, C.border);
+  row('Change in value', (m) => m.change, y + h - 26);
+  return b;
+}
+
+function bottomPanels(s, y) {
+  const h = 312, w = HALF, x2 = X2;
+  let b = moneyInPanel(s.moneyIn, y, h) + panel(y, h, x2, w);
   // The board, and earnings
   const bx = x2 + IN, end = x2 + w - IN;
   b += heading(y, 'BOARD & AHEAD', s.board?.when, bx, end);
@@ -259,7 +345,7 @@ function renderSvg(s) {
   let body = `<defs><linearGradient id="mk"><stop offset="0" stop-color="${C.down}"/><stop offset=".42" stop-color="#2a3347"/><stop offset=".58" stop-color="#2a3347"/><stop offset="1" stop-color="${C.up}"/></linearGradient>`
     + `${grad('ar', C.accent, 0.38, 0)}${grad('arDown', C.accent, 0, 0.38)}</defs>`;
   let y = PAD;
-  for (const part of [(q) => header(s, q), (q) => balancePanel(s.balance, q), (q) => marketPanel(s.market, q), (q) => pnlPanel(s.pnl, q), (q) => sectorPanel(s, q), (q) => bottomPanels(s, q)]) {
+  for (const part of [(q) => header(s, q), (q) => balancePanel(s.balance, q), (q) => marketPanel(s.market, q), (q) => pnlPanel(s.pnl, q), (q) => sectorPanel(s, q), (q) => positionPanels(s, q), (q) => moversPanel(s, q), (q) => bottomPanels(s, q)]) {
     const r = part(y);
     body += r.b; y = r.y;
   }

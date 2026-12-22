@@ -45,6 +45,10 @@ function weekdays(from, to) {
   return out;
 }
 
+/** Transfers with no amount are not trades: same skip rule as the portfolio's own books. */
+const usableTrades = (trades) => (trades || []).filter((t) => t.symbol && t.quantity > 0 && ['buy', 'sell'].includes(t.action)
+  && !(t.action === 'sell' ? (t.total === 0 || t.price === 0) : (t.total === 0 && t.price === 0)));
+
 /**
  * @param {object} o
  * @param {object[]} o.trades   {symbol, date, action, quantity, price, total, currency, type}
@@ -55,9 +59,7 @@ function weekdays(from, to) {
  *   value, pnl, bought, and shares / lastPriceDate at the end
  */
 function buildLedger({ trades, prices, usdToCad, asOf }) {
-  // Transfers with no amount are not trades: same skip rule as the portfolio's own books
-  const usable = (trades || []).filter((t) => t.symbol && t.quantity > 0 && ['buy', 'sell'].includes(t.action)
-    && !(t.action === 'sell' ? (t.total === 0 || t.price === 0) : (t.total === 0 && t.price === 0)));
+  const usable = usableTrades(trades);
   if (!usable.length) return null;
   const ordered = orderTradesForCosting(usable);
   const days = weekdays(iso(new Date(ordered[0].date)), asOf);
@@ -204,7 +206,10 @@ function sectorRows(ledger, sectorOf) {
 /** Today's biggest gains and losses in C$, and how many holdings rose. `skip`: not priced for today. */
 function movers(ledger, { n = 3, skip = new Set() } = {}) {
   const i = ledger.days.length - 1;
-  const all = Object.entries(ledger.symbols).filter(([s]) => !skip.has(s)).map(([symbol, x]) => ({ symbol, pnl: x.pnl[i], held: x.value[i] >= 1 }));
+  const all = Object.entries(ledger.symbols).filter(([s]) => !skip.has(s)).map(([symbol, x]) => {
+    const start = (i > 0 ? x.value[i - 1] : 0) + x.bought[i];
+    return { symbol, pnl: x.pnl[i], pct: start >= 0.01 ? (x.pnl[i] / start) * 100 : null, held: x.value[i] >= 1 };
+  });
   const held = all.filter((m) => m.held);
   return {
     up: all.filter((m) => m.pnl >= 0.5).sort((a, b) => b.pnl - a.pnl).slice(0, n),
@@ -214,4 +219,66 @@ function movers(ledger, { n = 3, skip = new Set() } = {}) {
   };
 }
 
-module.exports = { HORIZONS, buildLedger, combine, baseIndex, change, horizonsOf, indexHorizons, pnlSeries, weeklyChanges, sectorRows, movers };
+/**
+ * The same trades with each holding split by account, so an account can be valued like a
+ * sector. A sale takes the shares of its own account first and then the others' (shares moved
+ * between accounts leave no trade), so the accounts always add up to the whole portfolio.
+ * @param {(trade) => string[]} accountsOf  more than one: shared evenly, as the dashboard does
+ * @returns {{ trades: object[], keys: Object<string, {symbol: string, account: string}> }}
+ */
+function splitByAccount(trades, accountsOf) {
+  const held = {}, keys = {}, out = [];
+  const put = (t, account, quantity) => {
+    const key = `${t.symbol}|${account}`;
+    keys[key] = { symbol: t.symbol, account };
+    out.push({ ...t, symbol: key, quantity, total: t.total * (quantity / t.quantity) });
+  };
+  for (const t of orderTradesForCosting(usableTrades(trades))) {
+    const mine = (held[t.symbol] = held[t.symbol] || {});
+    const accounts = accountsOf(t);
+    if (t.action === 'buy') {
+      for (const a of accounts) { mine[a] = (mine[a] || 0) + t.quantity / accounts.length; put(t, a, t.quantity / accounts.length); }
+      continue;
+    }
+    let left = t.quantity;
+    const others = Object.keys(mine).filter((a) => !accounts.includes(a)).sort((a, b) => mine[b] - mine[a]);
+    for (const a of [...accounts, ...others]) {
+      const part = Math.min(left, mine[a] || 0);
+      if (part <= EPS) continue;
+      mine[a] -= part; left -= part;
+      put(t, a, part);
+    }
+  }
+  return { trades: out, keys };
+}
+
+/** One row per account, largest first. `ledger` is built from splitByAccount's trades. */
+function accountRows(ledger, keys) {
+  const groups = {};
+  for (const k of Object.keys(ledger.symbols)) (groups[keys[k].account] = groups[keys[k].account] || []).push(k);
+  const rows = Object.entries(groups).map(([name, names]) => {
+    const g = combine(ledger, names);
+    return { name, value: g.value[g.value.length - 1], horizons: horizonsOf(ledger, g) };
+  }).filter((r) => r.value >= 1).sort((a, b) => b.value - a.value);
+  const total = rows.reduce((s, r) => s + r.value, 0);
+  return rows.map((r) => ({ ...r, weightPct: (r.value / total) * 100 }));
+}
+
+/**
+ * Why the investments are worth more or less than a week and a month ago: what you put in
+ * (buys less sales) and what the market did. The two always add up to the change.
+ */
+function moneyIn(ledger, group, funds) {
+  const n = ledger.days.length;
+  const sum = (list, base) => list.slice(base + 1).reduce((a, b) => a + b, 0);
+  return ['w1', 'm1'].map((key) => {
+    const h = HORIZONS.find((x) => x.key === key);
+    const base = Math.max(-1, baseIndex(ledger.days, h));
+    const change = group.value[n - 1] - (base >= 0 ? group.value[base] : 0);
+    const growth = sum(group.pnl, base), bought = sum(group.bought, base), net = change - growth;
+    const intoFunds = sum(funds.bought, base);
+    return { days: h.days, change, growth, net, bought: bought - intoFunds, funds: intoFunds, sold: Math.max(0, bought - net) };
+  });
+}
+
+module.exports = { splitByAccount, accountRows, moneyIn, HORIZONS, buildLedger, combine, baseIndex, change, horizonsOf, indexHorizons, pnlSeries, weeklyChanges, sectorRows, movers };

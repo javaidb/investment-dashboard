@@ -23,6 +23,7 @@ const STATE_FILE = path.join(DATA, 'summary-state.json');
 const BOARD_FILE = path.join(DATA, 'board-latest.json');
 const PORTFOLIO_FILE = path.join(DATA, 'portfolios.json');
 const OVERRIDES_KEY = 'portfolio-framework-positions-v2';
+const SECTOR_CAPS_KEY = 'portfolio-framework-sectors-v2';
 const LIMITS_KEY = 'portfolio-framework-limits-v1'; // where the cash balance you enter in Rules is kept
 const FUND_SECTOR = 'Index Funds';
 const FUND_STALE_DAYS = 5;
@@ -33,6 +34,8 @@ const writeJson = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true })
 const localDay = (d) => d.toLocaleDateString('en-CA');
 const minutes = (d) => d.getHours() * 60 + d.getMinutes();
 const shortDay = (date) => new Date(`${date}T00:00:00Z`).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+
+const list = (names, n = 6) => (names.length > n ? `${names.slice(0, n).join(', ')} and ${names.length - n} more` : names.join(', '));
 
 // ── sectors ──────────────────────────────────────────────────────────────────
 // Yahoo and older cache entries name some sectors differently from the Targets page
@@ -64,7 +67,7 @@ function fundTrades(investments, taken) {
     const symbol = taken.has(inv.symbol) ? `${inv.symbol} (fund)` : inv.symbol;
     const bought = inv.purchases?.length ? inv.purchases
       : [{ date: inv.initialDate, amount: inv.initialAmount }, ...inv.contributions].map((c) => ({ ...c, shares: c.amount }));
-    for (const b of bought) if (b.amount > 0) trades.push({ symbol, date: b.date, action: 'buy', quantity: b.shares, price: b.amount / b.shares, total: b.amount, currency: 'CAD', type: 'f' });
+    for (const b of bought) if (b.amount > 0) trades.push({ symbol, date: b.date, action: 'buy', quantity: b.shares, price: b.amount / b.shares, total: b.amount, currency: 'CAD', type: 'f', accounts: inv.accounts });
     prices[symbol] = inv.prices || [];
   }
   return { trades, prices, missing };
@@ -82,6 +85,70 @@ function balanceParts(ledger, { types, sectorOf, cash }) {
   return { total, parts: Object.entries(sum).filter(([, v]) => v >= 1).map(([kind, value]) => ({ kind, value, pct: (value / total) * 100 })) };
 }
 
+// ── concentration ────────────────────────────────────────────────────────────
+/**
+ * The largest holdings against the limits in Rules. Measured as the board and the Targets
+ * page do: a share of the sleeve, which leaves out crypto, the recurring index funds and
+ * the ETFs you marked as outside it.
+ * @param {null | {position: (symbol) => object|null, sectorCap: (sector) => number|undefined}} rules
+ */
+function concentration(ledger, { types, sectorOf, rules, n = 5 }) {
+  const all = Object.entries(ledger.symbols)
+    .map(([symbol, x]) => ({ symbol, shares: x.shares, value: x.value[x.value.length - 1], fw: rules?.position(symbol) || null }))
+    .filter((p) => p.shares > 0.001 && p.value > 0 && !['c', 'f'].includes(types[p.symbol]) && !p.fw?.excludeFromSleeve);
+  const total = all.reduce((s, p) => s + p.value, 0);
+  if (!(total > 0)) return null;
+  // Past the limit as printed: 5.04% reads as 5.0% and is not called over 5%
+  const over = (pct, limit) => limit != null && pct >= limit + 0.05;
+  const positions = all.map(({ symbol, value, fw }) => {
+    const pct = (value / total) * 100, cap = fw?.capPct ?? null, ceiling = fw?.ceilingPct ?? null;
+    const limit = cap != null && ceiling != null ? Math.min(cap, ceiling) : cap ?? ceiling;
+    return { symbol, pct, limit, over: over(pct, ceiling) ? 'ceiling' : over(pct, limit) ? 'cap' : null };
+  }).sort((a, b) => b.pct - a.pct);
+  const bySector = {};
+  for (const p of all) bySector[sectorOf(p.symbol)] = (bySector[sectorOf(p.symbol)] || 0) + (p.value / total) * 100;
+  const sectors = Object.entries(bySector).map(([name, pct]) => ({ name, pct, cap: rules?.sectorCap(name) ?? null }))
+    .filter((s) => s.name !== 'Other' && over(s.pct, s.cap)) // Other: no sector set, so nothing to be over
+    .sort((a, b) => (b.pct - b.cap) - (a.pct - a.cap));
+  return { top: positions.slice(0, n), overCount: positions.filter((p) => p.over).length, held: positions.length, sectors, limitsKnown: !!rules };
+}
+
+// ── headlines ────────────────────────────────────────────────────────────────
+const COMMON = new Set(['the', 'first', 'bank', 'royal', 'canadian', 'american', 'national', 'united', 'general', 'global', 'international', 'new', 'north', 'great', 'western', 'southern', 'pacific', 'advanced', 'applied']);
+const words = (s) => String(s || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
+/** What a headline must say to be about this company: its first word, or two when the first is a common one. */
+const nameKey = (name) => { const w = words(name); if (w[0] === 'the') w.shift(); return w.slice(0, COMMON.has(w[0]) ? 2 : 1).join(' '); };
+
+/**
+ * The newest headline that opens with the company's name. Yahoo tags stories with every ticker they
+ * mention, so most of what it returns for a stock is about something else.
+ */
+function pickHeadline(news, { ticker, name, since }) {
+  const key = nameKey(name);
+  if (key.length < 3) return null;
+  return (news || []).filter((n) => n.title && n.providerPublishTime * 1000 >= since && (n.relatedTickers || []).includes(ticker)
+    // Named at the start: further in, it is usually a story about someone else
+    && ` ${words(n.title).slice(0, 4).join(' ')} `.includes(` ${key} `))
+    .sort((a, b) => b.providerPublishTime - a.providerPublishTime)
+    .map((n) => ({ title: n.title.replace(/\s+/g, ' ').trim(), publisher: n.publisher || '' }))[0] || null;
+}
+
+async function yahooHeadline(symbol, since) {
+  const ask = async (q) => (await axios.get('https://query1.finance.yahoo.com/v1/finance/search', {
+    params: { q, quotesCount: 3, newsCount: 10 }, timeout: 8000, headers: { 'User-Agent': 'Mozilla/5.0' },
+  })).data;
+  const quote = (data, ticker) => data.quotes?.find((q) => q.symbol === ticker);
+  const own = await ask(symbol), listing = quote(own, symbol);
+  if (!listing || listing.quoteType !== 'EQUITY') return null;
+  const name = listing.longname || listing.shortname;
+  const found = pickHeadline(own.news, { ticker: symbol, name, since });
+  const us = symbol.replace(/\.(TO|V|NE|CN)$/, '');
+  if (found || us === symbol) return found;
+  // Stories on a Canadian company are filed under its US listing, if that ticker is the same company
+  const other = await ask(us), twin = quote(other, us);
+  return twin && nameKey(twin.longname || twin.shortname) === nameKey(name) ? pickHeadline(other.news, { ticker: us, name, since }) : null;
+}
+
 // ── inputs ───────────────────────────────────────────────────────────────────
 /** Everything that touches a file, a cache or the network, so tests can stand in for it. */
 const live = {
@@ -94,6 +161,18 @@ const live = {
   cachedSector: (symbol) => require('../cache').get(symbol)?.sector,
   board: () => readJson(BOARD_FILE, null),
   funds: async () => (await require('./recurring-investments').getAllRecurringInvestments({ history: true })).investments,
+  headline: yahooHeadline,
+  accountOf: () => require('../routes/portfolio').accountLookup(),
+  /** Your limits, resolved by the board's own code so the card and the board cannot disagree. */
+  rules: (settings) => {
+    const { portfolio: P, framework: F } = require('./headless-board').loadEngine();
+    P.applyLimits(settings[LIMITS_KEY] || {});
+    const overrides = settings[OVERRIDES_KEY] || {}, caps = settings[SECTOR_CAPS_KEY] || {};
+    return {
+      position: (symbol) => (P.isFrameworkExcluded(symbol) ? null : F.resolveFramework(symbol, overrides)),
+      sectorCap: (sector) => caps[sector]?.cap ?? P.SECTOR_POLICIES[sector]?.cap ?? P.LIMITS.sectorCapPct ?? undefined,
+    };
+  },
   api: (url, params) => axios.get(`http://127.0.0.1:${process.env.PORT || 5000}${url}`, { params, timeout: 180000 }).then((r) => r.data),
   /** Re-fetch the last week of daily bars and exchange rates, so a bar saved while the market was open becomes the close. */
   refresh: async (symbols) => {
@@ -189,7 +268,6 @@ async function buildSummary({ refresh = false, io = live } = {}) {
   const fundDates = held.filter(([s, x]) => types[s] === 'f' && x.lastPriceDate).map(([, x]) => x.lastPriceDate).sort();
   const waiting = new Set(held.filter(([s, x]) => types[s] === 'f' && !(x.lastPriceDate >= asOf)).map(([s]) => s));
   late.push(...held.filter(([s, x]) => types[s] === 'f' && x.lastPriceDate && (Date.parse(asOf) - Date.parse(x.lastPriceDate)) / 86400000 > FUND_STALE_DAYS).map(([s]) => s));
-  const list = (names) => (names.length > 6 ? `${names.slice(0, 6).join(', ')} and ${names.length - 6} more` : names.join(', '));
   const closed = asOf === today && minutes(now) >= MARKET_CLOSE_MINUTES;
   const isToday = asOf === today;
   const notes = [];
@@ -203,6 +281,23 @@ async function buildSummary({ refresh = false, io = live } = {}) {
   // No price for the day yet is not a flat day
   for (const r of sectors) if (r.name === FUND_SECTOR && waiting.size) r.horizons.d1 = null;
   const balance = balanceParts(ledger, { types, sectorOf, cash });
+  const attempt = (f, what) => { try { return f(); } catch (e) { console.warn(`[summary] ${what} not available: ${e.message}`); return null; } };
+
+  const rules = settings ? attempt(() => io.rules(settings), 'your limits') : null;
+  const accounts = attempt(() => {
+    const accountOf = io.accountOf();
+    const split = N.splitByAccount(trades, (t) => (t.type !== 'f' ? [accountOf(t)] : t.accounts?.length ? t.accounts : ['No account set']));
+    const priced = Object.fromEntries(Object.entries(split.keys).map(([k, { symbol }]) => [k, prices[symbol]]));
+    return N.accountRows(N.buildLedger({ trades: split.trades, prices: priced, usdToCad: (d) => rates.get(d), asOf }), split.keys);
+  }, 'accounts');
+
+  // A headline for the day's two biggest moves that have one, published since the close before
+  const movers = N.movers(ledger, { skip: waiting });
+  const since = Date.parse(`${ledger.days[ledger.days.length - 2]}T21:00:00Z`);
+  const biggest = [...movers.up, ...movers.down].filter((m) => types[m.symbol] === 's').sort((a, b) => Math.abs(b.pnl) - Math.abs(a.pnl));
+  const found = await Promise.all(biggest.map((m) => soft(io.headline(m.symbol, since), `headline for ${m.symbol}`)));
+  const headlines = biggest.map((m, i) => found[i] && { symbol: m.symbol, ...found[i] }).filter(Boolean)
+    .filter((h, i, list) => list.findIndex((x) => x.title === h.title) === i).slice(0, 2);
 
   return {
     asOf,
@@ -219,7 +314,11 @@ async function buildSummary({ refresh = false, io = live } = {}) {
     index: spy.length ? N.indexHorizons(spy, ledger.days) : null,
     pnl: N.pnlSeries(ledger, all),
     sectors,
-    movers: N.movers(ledger, { skip: waiting }),
+    movers,
+    headlines,
+    concentration: concentration(ledger, { types, sectorOf, rules }),
+    accounts,
+    moneyIn: N.moneyIn(ledger, all, N.combine(ledger, Object.keys(types).filter((s) => types[s] === 'f'))),
     market: regime?.success && regime.market ? regime.market : null,
     board: boardPart(io.board(), now),
     earnings: earnings?.success
@@ -245,6 +344,10 @@ function message(s) {
     const say = (r) => `${r.name} ${card.cad(r.horizons.d1.pnl)}`;
     lines.push(`Best ${say(sectors[0])} · worst ${say(sectors[sectors.length - 1])}`);
   }
+  const big = [...s.movers.up, ...s.movers.down].sort((a, b) => Math.abs(b.pnl) - Math.abs(a.pnl)).slice(0, 2);
+  if (big.length) lines.push(`Biggest moves: ${big.map((m) => `${m.symbol} ${card.cad(m.pnl)}${m.pct == null ? '' : ` (${card.pct(m.pct)})`}`).join(' · ')}`);
+  const over = [...(s.concentration?.top || []).filter((p) => p.over).map((p) => `${p.symbol} ${p.pct.toFixed(1)}%`), ...(s.concentration?.sectors || []).map((x) => `${x.name} ${x.pct.toFixed(0)}%`)];
+  if (over.length) lines.push(`Over your limits: ${list(over, 4)}`);
   if (s.notes.length) lines.push(...s.notes);
   const up = d && Math.round(d.pnl) >= 0;
   return {
@@ -307,4 +410,4 @@ function schedule(cron) {
   console.log('⏰ End-of-day summary: weekdays 16:45 (Toronto), to ntfy');
 }
 
-module.exports = { buildSummary, message, run, runScheduled, schedule, sectorLookup, boardPart, fundTrades, balanceParts };
+module.exports = { buildSummary, message, run, runScheduled, schedule, sectorLookup, boardPart, fundTrades, balanceParts, concentration, pickHeadline };

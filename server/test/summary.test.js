@@ -137,6 +137,9 @@ function standIn({ now = new Date(2026, 11, 22, 16, 45), lastBar = '2026-12-22',
     seeds: () => ({ AAA: { sector: 'Tech' }, 'BB&B.TO': { sector: 'Food & Drink <new>' } }),
     cachedSector: () => null,
     board: () => null,
+    accountOf: () => (t) => ({ AAA: 'TFSA' })[t.symbol] || 'Non-Reg',
+    headline: async (s) => { if (fail) throw new Error('down'); return s === 'AAA' ? { title: 'AAA & Co <beats>', publisher: 'Wire' } : null; },
+    rules: () => { if (fail) throw new Error('down'); return { position: (s) => (s === 'AAA' ? { capPct: 5, ceilingPct: 8 } : null), sectorCap: (n) => (n === 'Tech' ? 25 : undefined) }; },
     // $1,000 at 10, then $100 at 11: 109.09 units, now 12; the newest price is yesterday's
     funds: async () => { if (fail) throw new Error('down'); return [{
       symbol: 'IDX100', enabled: true, initialDate: '2026-06-01', initialAmount: 1000, contributions: [{ date: '2026-09-01', amount: 100 }],
@@ -199,6 +202,68 @@ test('a fund that is also traded keeps both, and one without prices is held at c
   const l = ledgerOf([trade('A', '2026-12-01', 'buy', 1, 100), ...f.trades], { A: closes('2026-12-01', '2026-12-22', () => 100), ...f.prices }, '2026-12-22');
   near(l.symbols.A.value.at(-1), 100);
   near(l.symbols['A (fund)'].value.at(-1), 350);
+});
+
+test('accounts add up to the portfolio every day, even when a sale is booked to the wrong one', () => {
+  const at = (d) => 100 + Number(d.slice(8));
+  const trades = [
+    trade('A', '2026-11-02', 'buy', 10, 100, { acct: ['TFSA'] }), trade('A', '2026-11-03', 'buy', 4, 100, { acct: ['RRSP'] }),
+    trade('A', '2026-12-01', 'sell', 6, 110, { acct: ['RRSP'] }),   // two more than the RRSP has
+    trade('A', '2026-12-02', 'sell', 20, 110, { acct: ['TFSA'] }),  // more than there are at all
+    trade('A', '2026-12-02', 'buy', 3, 110, { acct: ['FHSA'] }),
+    trade('F', '2026-11-02', 'buy', 10, 100, { acct: ['TFSA', 'FHSA'] }),
+  ];
+  const prices = { A: closes('2026-11-02', '2026-12-22', at), F: closes('2026-11-02', '2026-12-22', at) };
+  const whole = ledgerOf(trades, prices, '2026-12-22');
+  const split = N.splitByAccount(trades, (t) => t.acct);
+  const parts = ledgerOf(split.trades, Object.fromEntries(Object.entries(split.keys).map(([k, v]) => [k, prices[v.symbol]])), '2026-12-22');
+  const a = N.combine(whole, Object.keys(whole.symbols)), b = N.combine(parts, Object.keys(parts.symbols));
+  a.value.forEach((v, i) => { near(b.value[i], v, whole.days[i]); near(b.pnl[i], a.pnl[i], whole.days[i]); });
+  const rows = N.accountRows(parts, split.keys);
+  near(rows.reduce((x, r) => x + r.weightPct, 0), 100);
+  near(rows.find((r) => r.name === 'TFSA').value, 5 * 122);
+});
+
+test('money in and growth add up to the change in value; index funds are told apart', () => {
+  const trades = [trade('A', '2026-10-01', 'buy', 10, 100), trade('A', '2026-12-17', 'buy', 5, 100), trade('A', '2026-12-18', 'sell', 2, 100), trade('F', '2026-12-21', 'buy', 1, 50)];
+  const l = ledgerOf(trades, { A: closes('2026-10-01', '2026-12-22', (d) => (d === '2026-12-22' ? 110 : 100)), F: closes('2026-10-01', '2026-12-22', () => 50) }, '2026-12-22');
+  const [week, month] = N.moneyIn(l, N.combine(l, ['A', 'F']), N.combine(l, ['F']));
+  near(week.bought, 500); near(week.funds, 50); near(week.sold, 200); near(week.net, 350); near(week.growth, 130); near(week.change, 480);
+  near(month.net + month.growth, month.change);
+  // Newer than the window: everything counts from nothing
+  const young = ledgerOf([trade('A', '2026-12-18', 'buy', 1, 100)], { A: closes('2026-12-18', '2026-12-22', () => 100) }, '2026-12-22');
+  near(N.moneyIn(young, N.combine(young, ['A']), N.combine(young, []))[0].net, 100);
+});
+
+test('limits: shares of the sleeve, past the ceiling, past the cap, and a sector over its own', () => {
+  const l = ledgerOf(Object.entries({ BIG: 20, CAP: 6, OK: 5.04, ETF: 500, BTC: 300, FUND: 400, REST: 68.96 }).map(([s, q]) => trade(s, '2026-12-01', 'buy', q, 10)),
+    Object.fromEntries(['BIG', 'CAP', 'OK', 'ETF', 'BTC', 'FUND', 'REST'].map((s) => [s, closes('2026-12-01', '2026-12-22', () => 10)])), '2026-12-22');
+  const c = S.concentration(l, { types: { BTC: 'c', FUND: 'f' }, sectorOf: (s) => (s === 'BIG' || s === 'CAP' ? 'Tech' : 'Other'), n: 4, rules: {
+    position: (s) => (s === 'ETF' ? { excludeFromSleeve: true } : s === 'REST' ? null : { capPct: 5, ceilingPct: 8 }), sectorCap: () => 25 } });
+  near(c.top[1].pct, 20);
+  assert.deepStrictEqual(c.top.map((p) => [p.symbol, p.over]), [['REST', null], ['BIG', 'ceiling'], ['CAP', 'cap'], ['OK', null]]);
+  assert.deepStrictEqual(c.sectors.map((x) => x.name), ['Tech']);
+  assert.strictEqual(c.overCount, 2);
+});
+
+test('a headline must be new, tagged with the stock and name the company', () => {
+  const since = Date.parse('2026-12-21T21:00:00Z');
+  const n = (title, hour, relatedTickers = ['AAPL']) => ({ title, publisher: 'P', providerPublishTime: Date.parse(`2026-12-22T${hour}:00:00Z`) / 1000, relatedTickers });
+  const pick = (news, o = {}) => S.pickHeadline(news, { ticker: 'AAPL', name: 'Apple Inc.', since, ...o })?.title;
+  assert.strictEqual(pick([n('Nvidia Through VOO', 18), n("Apple's new phone", 15), n('Apple cuts prices', 14), n('Pineapple futures', 19), n('Small firm launches tools to help users of Apple', 20)]), "Apple's new phone");
+  assert.strictEqual(pick([n('Apple sues', 15, ['MSFT']), { ...n('Apple old', 15), providerPublishTime: since / 1000 - 60 }]), undefined);
+  // A common first word is not enough on its own
+  assert.strictEqual(pick([n('Bank stocks fall', 15)], { name: 'Bank of Nova Scotia' }), undefined);
+});
+
+test('the new panels: percentages on movers, a headline safe to draw, limits in the text', async () => {
+  const s = await S.buildSummary({ io: standIn() });
+  const m = [...s.movers.up, ...s.movers.down].find((x) => x.symbol === 'AAA');
+  near(m.pct, (m.pnl / (s.accounts.find((a) => a.name === 'TFSA').value - m.pnl)) * 100);
+  assert.deepStrictEqual(s.accounts.map((a) => a.name).sort(), ['No account set', 'Non-Reg', 'TFSA']);
+  near(s.accounts.reduce((x, a) => x + a.value, 0), s.value);
+  assert.match(renderSvg(s), /AAA &amp; Co &lt;beats&gt;/);
+  assert.match(S.message(s).body, /Over your limits: AAA/);
 });
 
 test('still draws when the market, earnings and board are all missing, and on a brand-new portfolio', async () => {
