@@ -5,6 +5,7 @@ const portfolioValueCache = require('../portfolio-value-cache');
 const holdingsCache = require('../cache');
 const { computeTechnicals } = require('../services/holdings-technicals');
 
+const BOARD_FILE = path.join(__dirname, '../data/cache', 'board-latest.json');
 const PORTFOLIO_FILE = path.join(__dirname, '../data/cache', 'portfolios.json');
 
 /**
@@ -22,12 +23,16 @@ const PORTFOLIO_FILE = path.join(__dirname, '../data/cache', 'portfolios.json');
  *   { schema: 1, portfolio, asOf, updatedAt, benchmark: { symbol: "SPY", moves },
  *     holdings: [{ symbol, type, brokers, weightPct, pnlPct, closeDate, moves: { d1, w1, m1,
  *       m3, ytd }, aboveEma50Pct, aboveEma200Pct, above50wSmaPct, above200wSmaPct, rsi14,
- *       fromHigh52wPct, vsBenchmark3mPct, shift }],
+ *       fromHigh52wPct, vsBenchmark3mPct, shift, suggestion }],
+ *     board: { asOf, stale },
  *     missing: [symbols with under 30 days of prices] }
  * shift: is the move a real change or a blip (services/trend-shift.js has the rules):
  *   { verdict: real|unconfirmed|blip|none, direction: up|down|null, agree, of, since, sessions,
  *     movePct, against: sector fund, checks: { size, held, trend, specific } }, each check with
  *   dir +1 / -1 / 0; null with too little history.
+ * suggestion: { action: sell|trim|add|review|ready|wait|hold, sizePct (of the position), why, note }
+ *   (services/suggest.js). Trades come only from the last computed Add/Trim board; board.stale
+ *   means there is none recent enough, and no trade is suggested.
  * Percentages; null where there is too little history. Prices in CAD, as on the board.
  */
 function latestHoldings(entry) {
@@ -56,6 +61,10 @@ function readTrades() {
   }
 }
 
+function readBoardFile() {
+  try { return JSON.parse(fs.readFileSync(BOARD_FILE, 'utf8')); } catch (error) { return null; }
+}
+
 function boardSeries() {
   // Loaded on first use: the board's code lives in the P&L routes
   const pnl = require('./pnl');
@@ -66,7 +75,7 @@ function boardSeries() {
   };
 }
 
-function makeRouter(cache = portfolioValueCache, { trades = readTrades, series = boardSeries } = {}) {
+function makeRouter(cache = portfolioValueCache, { trades = readTrades, series = boardSeries, board = readBoardFile } = {}) {
   const router = express.Router();
 
   router.get('/technicals', async (req, res) => {
@@ -77,7 +86,7 @@ function makeRouter(cache = portfolioValueCache, { trades = readTrades, series =
       if (!latest) {
         return res.status(404).json({ schema: 1, portfolio, error: 'no portfolio history yet' });
       }
-      const result = await computeTechnicals({ holdings: latest.holdings, trades: trades(), ...series() });
+      const result = await computeTechnicals({ holdings: latest.holdings, trades: trades(), board: board(), ...series() });
       res.json({ schema: 1, portfolio, asOf: latest.asOf, updatedAt: entry.lastModified || null, ...result });
     } catch (error) {
       console.error('Holdings technicals error:', error);

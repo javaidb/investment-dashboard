@@ -927,6 +927,8 @@ router.post('/board-log', (req, res) => {
         tag: String(r.tag || '').slice(0, 40),
         amountCAD: Number.isFinite(Number(r.amountCAD)) ? Math.round(Number(r.amountCAD)) : 0,
         priceCAD: Number.isFinite(Number(r.priceCAD)) ? Number(r.priceCAD) : null,
+        // Held back by its track record: graded like any other, but nobody was told to do it
+        ...(r.withheld === true ? { withheld: true } : {}),
       }));
     const log = loadBoardLog();
     // The local calendar day: an evening session must not be filed under tomorrow

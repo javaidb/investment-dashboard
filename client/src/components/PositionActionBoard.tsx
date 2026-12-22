@@ -3,14 +3,14 @@ import { useQuery } from 'react-query';
 import axios from 'axios';
 import { POSITION_SEEDS, isFrameworkExcluded, LIMITS } from '../data/portfolio-framework';
 import { SectorOverride } from '../data/framework-overrides';
-import { persistSetting, FRAMEWORK_CHANGED_EVENT } from '../utils/userSettings';
+import { persistSetting, SYNCED_KEYS, FRAMEWORK_CHANGED_EVENT } from '../utils/userSettings';
 import { loadFrameworkOverrides, resolveFramework, ResolvedPosition } from '../utils/framework';
 import PositionTrimChart, { ChartRung } from './PositionTrimChart';
 import { useMarketState } from './MarketStateGauge';
 import RulesPanel from './RulesPanel';
 import {
   scoreReplay, scoreLive, UniverseBacktest, verdictOf, rebuyVerdictOf, standingOf, standingNote, governActions,
-  recordKey, recordKeyOf, TrackRecord, Standing, REBUY_PCT, ReplayAudit, ReplaySnapshot, AuditRow, AuditCell, Verdict,
+  recordKeyOf, TrackRecord, trackRecords, SavedBacktest, SavedBacktests, savedBacktestsKey, policyKeyOf, Standing, REBUY_PCT, ReplayAudit, ReplaySnapshot, AuditRow, AuditCell, Verdict,
   MIN_WEEKS, FLAT_EDGE_PTS,
 } from '../utils/boardReplay';
 import { readFundamentals } from '../utils/fundamentals';
@@ -285,24 +285,24 @@ interface UniverseRun {
 }
 
 /**
- * The last result of each backtest, kept in the browser.
+ * The last result of each backtest, kept in the browser and on the server.
  *
  * The backtest across every asset takes minutes, and its verdicts are shown on
  * the board's rows — which would otherwise be blank until the audit had been
  * opened and left to finish, every time the page loaded. Stored with the rules
- * it ran under, so a result from older rules can be marked as such.
+ * it ran under, so a result from older rules can be marked as such. The server
+ * needs them too: its board (phone alerts and cards) holds back the same rows.
  */
-interface SavedBacktest { result: ReplayAudit; policyKey: string; ranAt: string }
-type SavedBacktests = Partial<Record<'universe' | 'holdings', SavedBacktest>>;
-// v2: cells carry weeks and halves; anything older cannot be given a verdict
-const savedBacktestsKey = (portfolioId: string) => `board-backtests-v2:${portfolioId}`;
 function loadBacktests(portfolioId: string): SavedBacktests {
   try { return JSON.parse(localStorage.getItem(savedBacktestsKey(portfolioId)) ?? '{}') || {}; } catch { return {}; }
 }
 function saveBacktest(portfolioId: string, which: 'universe' | 'holdings', result: ReplayAudit, policyKey: string) {
   try {
     const entry: SavedBacktest = { result, policyKey, ranAt: new Date().toLocaleDateString('en-CA') };
-    localStorage.setItem(savedBacktestsKey(portfolioId), JSON.stringify({ ...loadBacktests(portfolioId), [which]: entry }));
+    const all = { ...loadBacktests(portfolioId), [which]: entry };
+    const key = savedBacktestsKey(portfolioId);
+    if ((SYNCED_KEYS as readonly string[]).includes(key)) persistSetting(key, all);
+    else localStorage.setItem(key, JSON.stringify(all));
   } catch { /* storage full or blocked: the result still shows for this visit */ }
 }
 
@@ -865,41 +865,6 @@ const PositionActionBoard: React.FC<Props> = ({
     [positions, resolved, sectorOverrides, trimsData, enrichedIndicators, policy, market, limitsRev],
   );
 
-  /**
-   * Tell the server what the board is saying today, so that later it can be
-   * asked whether following it helped.
-   *
-   * Once per day per browser, and only after the indicators have arrived — a
-   * board logged before its data loaded would record holds that were really
-   * just "not known yet". The server keeps one snapshot per day regardless.
-   */
-  useEffect(() => {
-    if (!emaData?.bySymbol || !indicators || board.actions.length === 0) return;
-    const today = new Date().toLocaleDateString('en-CA');
-    let last: string | null = null;
-    try { last = localStorage.getItem('board-log-date'); } catch {}
-    if (last === today) return;
-    const rows = board.actions
-      .filter(a => a.direction !== 'hold' || (a.pending && a.near))
-      .filter(a => !a.suppressed)
-      .map(a => ({
-        symbol: a.symbol,
-        direction: a.direction === 'hold' ? a.pending : a.direction,
-        state: a.direction === 'hold' ? 'close' : 'ask',
-        tag: a.reasonTag,
-        amountCAD: a.amountCAD,
-        priceCAD: enrichedIndicators[a.symbol]?.closeCAD ?? null,
-      }));
-    // A short fingerprint of the rules in force, so the record can say when they changed
-    let h = 5381;
-    const rulesText = JSON.stringify({ ...policy, audit: undefined });
-    for (let i = 0; i < rulesText.length; i++) h = ((h * 33) ^ rulesText.charCodeAt(i)) >>> 0;
-    axios.post('/api/pnl/board-log', { rows, rules: h.toString(16), riskOff: market?.dial?.riskOff ?? null })
-      .then(() => { try { localStorage.setItem('board-log-date', today); } catch {} })
-      .catch(err => console.warn('Could not log the board:', err?.message));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [board.actions, emaData, indicators]);
-
   const { data: audit } = useQuery(
     ['board-audit', portfolioId],
     async () => (await axios.get(`/api/pnl/board-audit/${portfolioId}`)).data,
@@ -933,8 +898,7 @@ const PositionActionBoard: React.FC<Props> = ({
    * It is the rules as they stood when it ran. Change a rule and the result is
    * marked stale rather than silently recomputed — it takes a while.
    */
-  // Without the audit switch: it governs what is shown, not what is tested
-  const policyKey = useMemo(() => JSON.stringify({ ...policy, audit: undefined }), [policy]);
+  const policyKey = useMemo(() => policyKeyOf(policy), [policy]);
   const [uni, setUni] = useState<{ status: UniverseRun['status']; done: number; total: number; result: ReplayAudit | null; policyKey: string | null; ranAt: string | null }>(() => {
     // The last run, so the board's rows have their verdicts before the audit is opened
     const kept = loadBacktests(portfolioId).universe;
@@ -950,7 +914,7 @@ const PositionActionBoard: React.FC<Props> = ({
     const sectors: Record<string, string> = { ...entrySectors };
     for (const [sym, fw] of Object.entries(resolved)) sectors[sym] = fw.sector;
     const bt = new UniverseBacktest(policy, sectors);
-    const key = JSON.stringify({ ...policy, audit: undefined });
+    const key = policyKeyOf(policy);
     setUni({ status: 'running', done: 0, total: symbols.length, result: null, policyKey: key, ranAt: null });
     try {
       // Ten years, so each rule is seen through more than one kind of market.
@@ -972,30 +936,33 @@ const PositionActionBoard: React.FC<Props> = ({
   }, [positions, universeSymbols, entrySectors, resolved, policy, portfolioId]);
 
   // The holdings replay is kept too: it is the only record of the rules about size
-  const [keptHoldings] = useState(() => loadBacktests(portfolioId).holdings ?? null);
+  const [keptHoldings, setKeptHoldings] = useState(() => loadBacktests(portfolioId).holdings ?? null);
   useEffect(() => {
     if (replay) saveBacktest(portfolioId, 'holdings', replay, policyKey);
   }, [replay, portfolioId, policyKey]);
 
-  /**
-   * The verdict behind each kind of suggestion, for the dot on its row.
-   *
-   * The backtest across every asset is the broader test, so it is read first;
-   * the replay of your own holdings fills in what cannot fire there.
-   */
-  const records = useMemo(() => {
-    const m = new Map<string, TrackRecord>();
-    const put = (result: ReplayAudit | null | undefined, source: TrackRecord['source'], stale: boolean) => {
-      for (const row of result?.byKind ?? []) {
-        const k = recordKey(row);
-        if (!m.has(k)) m.set(k, { row, source, stale });
-      }
+  // Results another browser saved arrive after the first render, with the other synced settings
+  useEffect(() => {
+    const reload = () => {
+      const saved = loadBacktests(portfolioId);
+      setKeptHoldings(saved.holdings ?? null);
+      const kept = saved.universe;
+      if (kept) setUni(u => (u.status === 'running' ? u
+        : { status: 'done', done: 0, total: 0, result: kept.result, policyKey: kept.policyKey, ranAt: kept.ranAt }));
     };
-    put(uni.result, 'universe', uni.policyKey !== policyKey);
-    if (replay) put(replay, 'holdings', false);
-    else put(keptHoldings?.result, 'holdings', keptHoldings?.policyKey !== policyKey);
-    return m;
-  }, [uni.result, uni.policyKey, replay, keptHoldings, policyKey]);
+    window.addEventListener(FRAMEWORK_CHANGED_EVENT, reload);
+    return () => window.removeEventListener(FRAMEWORK_CHANGED_EVENT, reload);
+  }, [portfolioId]);
+
+  /** The verdict behind each kind of suggestion, for the dot on its row. */
+  const records = useMemo(
+    () => trackRecords(
+      { result: uni.result, policyKey: uni.policyKey ?? undefined },
+      replay ? { result: replay, policyKey } : keptHoldings,
+      policyKey,
+    ),
+    [uni.result, uni.policyKey, replay, keptHoldings, policyKey],
+  );
 
   // Started the first time the audit is opened, once the universe is known
   useEffect(() => {
@@ -1047,6 +1014,44 @@ const PositionActionBoard: React.FC<Props> = ({
     () => governActions(board.actions, records, policy.audit),
     [board.actions, records, policy.audit],
   );
+
+  /**
+   * Tell the server what the board is saying today, so that later it can be
+   * asked whether following it helped.
+   *
+   * Once per day per browser, and only after the indicators have arrived — a
+   * board logged before its data loaded would record holds that were really
+   * just "not known yet". The server keeps one snapshot per day regardless.
+   */
+  useEffect(() => {
+    if (!emaData?.bySymbol || !indicators || board.actions.length === 0) return;
+    const today = new Date().toLocaleDateString('en-CA');
+    let last: string | null = null;
+    try { last = localStorage.getItem('board-log-date'); } catch {}
+    if (last === today) return;
+    const heldBack = new Set(governed.filter(a => a.governed?.from).map(a => a.symbol));
+    const rows = board.actions
+      .filter(a => a.direction !== 'hold' || (a.pending && a.near))
+      .filter(a => !a.suppressed)
+      .map(a => ({
+        symbol: a.symbol,
+        direction: a.direction === 'hold' ? a.pending : a.direction,
+        state: a.direction === 'hold' ? 'close' : 'ask',
+        tag: a.reasonTag,
+        amountCAD: a.amountCAD,
+        priceCAD: enrichedIndicators[a.symbol]?.closeCAD ?? null,
+        // Held back by its track record: still logged and graded, not alerted on
+        ...(heldBack.has(a.symbol) ? { withheld: true } : {}),
+      }));
+    // A short fingerprint of the rules in force, so the record can say when they changed
+    let h = 5381;
+    const rulesText = JSON.stringify({ ...policy, audit: undefined });
+    for (let i = 0; i < rulesText.length; i++) h = ((h * 33) ^ rulesText.charCodeAt(i)) >>> 0;
+    axios.post('/api/pnl/board-log', { rows, rules: h.toString(16), riskOff: market?.dial?.riskOff ?? null })
+      .then(() => { try { localStorage.setItem('board-log-date', today); } catch {} })
+      .catch(err => console.warn('Could not log the board:', err?.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [board.actions, governed, emaData, indicators]);
 
   const rows = useMemo(() => {
     const depth = (a: PositionAction) => a.unrealizedPnLPct ?? 0;

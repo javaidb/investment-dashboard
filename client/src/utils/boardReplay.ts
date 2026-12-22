@@ -418,6 +418,38 @@ export interface TrackRecord {
   stale: boolean;
 }
 
+/** The last result of a backtest, with the rules it ran under. */
+export interface SavedBacktest { result: ReplayAudit; policyKey: string; ranAt: string }
+export type SavedBacktests = Partial<Record<'universe' | 'holdings', SavedBacktest>>;
+// v2: cells carry weeks and halves; anything older cannot be given a verdict
+export const savedBacktestsKey = (portfolioId: string) => `board-backtests-v2:${portfolioId}`;
+
+/** What identifies the rules tested. Without the audit switch: it governs what is shown, not what is tested. */
+export const policyKeyOf = (policy: TrimPolicy) => JSON.stringify({ ...policy, audit: undefined });
+
+/**
+ * The verdict behind each kind of suggestion, by `recordKey`. The page and the
+ * server's board (headless-board.js) both build it here, so they hold back the same rows.
+ *
+ * The backtest across every asset is the broader test, so it is read first;
+ * the replay of your own holdings fills in what cannot fire there.
+ */
+export function trackRecords(
+  universe: Partial<Pick<SavedBacktest, 'policyKey'>> & { result?: ReplayAudit | null } | null | undefined,
+  holdings: Partial<Pick<SavedBacktest, 'policyKey'>> & { result?: ReplayAudit | null } | null | undefined,
+  policyKey: string,
+): Map<string, TrackRecord> {
+  const m = new Map<string, TrackRecord>();
+  for (const [saved, source] of [[universe, 'universe'], [holdings, 'holdings']] as const) {
+    const rows = saved?.result?.byKind;
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const k = recordKey(row);
+      if (!m.has(k)) m.set(k, { row, source, stale: saved?.policyKey !== policyKey });
+    }
+  }
+  return m;
+}
+
 /** Triggers that carry out something you decided in advance, rather than predict. */
 const DECLARED_TRIMS = ['exit', 'oversized', 'above-build-target', 'sector-cap', 'profit-target', 'target-reached'];
 

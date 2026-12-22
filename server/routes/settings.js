@@ -33,6 +33,7 @@ const ALLOWED_KEYS = new Set([
   'timing-user-targets',
   'trim-policy-v1',
   'portfolio-framework-limits-v1',
+  'board-backtests-v2:master-portfolio',
 ]);
 
 function loadSettings() {

@@ -20,19 +20,19 @@ const ema = {
   'VFV.TO': { aboveEma50Pct: 1, aboveEma200Pct: 6, close: 110 },
 };
 
-function standIn() {
+function standIn(settings = {}, hot = null) {
   const app = express();
   app.use(express.json());
   const seen = { log: null };
-  app.get('/api/settings', (q, r) => r.json({}));
+  app.get('/api/settings', (q, r) => r.json(settings));
   app.get('/api/portfolio/insights', (q, r) => r.json({ positions }));
   app.get('/api/portfolio/cache/data', (q, r) => r.json({ cache: { ABC: { subsector: ['Biotech'] }, AAPL: { subsector: 'Hardware' } } }));
   app.post('/api/rebalancing-recommendations/all-active', (q, r) => r.json({
-    recommendations: q.body.holdings.map((h) => ({ symbol: h.symbol, indicators: { rsi: 55, momentum5: 1, momentum20: 3, distanceFromMA50: '2%', macdBullish: true } })),
+    recommendations: q.body.holdings.map((h) => ({ symbol: h.symbol, indicators: { rsi: 55, momentum5: 1, momentum20: 3, distanceFromMA50: '2%', macdBullish: true, ...(h.symbol === hot ? { rsi: 86, momentum5: 12, momentum20: 45, distanceFromMA20: '25%', distanceFromMA50: '45%', bollingerB: 1.2 } : {}) } })),
   }));
   app.get('/api/pnl/recent-trims/:id', (q, r) => r.json({ bySymbol: {}, buysBySymbol: {} }));
   app.get('/api/market/regime', (q, r) => r.json({ success: true, market: MARKET }));
-  app.post('/api/pnl/ema-batch', (q, r) => r.json({ bySymbol: Object.fromEntries(q.body.symbols.map((s) => [s, ema[s]])) }));
+  app.post('/api/pnl/ema-batch', (q, r) => r.json({ bySymbol: Object.fromEntries(q.body.symbols.map((s) => [s, s === hot ? { ...ema[s], aboveEma50Pct: 45, aboveEma200Pct: 90 } : ema[s]])) }));
   app.post('/api/analyst/insider/batch', (q, r) => r.json({ insiders: {} }));
   app.post('/api/quality/batch', (q, r) => r.json({ results: {} }));
   app.get('/api/fibonacci/batch', (q, r) => r.json([]));
@@ -85,6 +85,27 @@ test('the server board matches the engine run directly, and logs like the page',
       fundamentals: loadEngine().fundamentals.readFundamentals(undefined), insider: null, fib: null, volatilityPct: null, peers: [],
     };
   }
+});
+
+test('a suggestion whose record is against it is not asked for, as on the page, but is still logged', async () => {
+  const run = async (settings) => {
+    const { s, seen, base } = await standIn(settings, 'AAPL');
+    try { return { snap: await computeBoard({ base, log: true }), log: seen.log.rows }; } finally { s.close(); }
+  };
+  const { replay } = loadEngine();
+  const plain = await run({});
+  assert.deepStrictEqual(plain.snap.withheld, [], 'no audit run yet: nothing held back');
+  // A record that lost to the typical asset at both horizons and in both halves
+  const bad = { count: 400, rightPct: 30, meanPct: -5, edgePct: -6, weeks: 100, halves: [-6, -6], rebuyEdgePct: -6, rebuyHalves: [-6, -6], filledPct: 50 };
+  const byKind = plain.snap.rows.map((r) => ({ direction: r.direction, state: r.state, kind: replay.kindOfTag(r.tag), at: { 20: { all: bad }, 60: { all: bad } } }));
+  const judged = await run({ 'board-backtests-v2:master-portfolio': { universe: { result: { byKind }, policyKey: 'old', ranAt: '2026-01-01' } } });
+  assert.ok(judged.snap.withheld.length > 0, 'something was held back');
+  for (const w of judged.snap.withheld) {
+    assert.strictEqual(w.standing, 'against');
+    assert.ok(!judged.snap.rows.some((r) => r.symbol === w.symbol), `${w.symbol} is off the board`);
+    assert.strictEqual(judged.log.find((r) => r.symbol === w.symbol).withheld, true);
+  }
+  assert.strictEqual(judged.log.length, plain.log.length, 'every row is still logged for grading');
 });
 
 const row = (o) => ({ state: 'ask', shares: 0, amountCAD: 0, priceCAD: null, label: '', tag: '', earningsInDays: null, suppressed: false, ...o });

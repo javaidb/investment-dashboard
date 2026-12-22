@@ -211,7 +211,8 @@ async function exclusive(name, fn) {
 function previousAskKeys(day) {
   const log = readJson(LOG_FILE, { days: {} });
   const prev = Object.keys(log.days || {}).filter((d) => d < day).sort().pop();
-  return new Set(asks(prev ? log.days[prev] : []).map(key));
+  // Rows held back by their track record were never on the board you saw
+  return new Set(asks(prev ? log.days[prev] : []).filter((r) => !r.withheld).map(key));
 }
 
 async function runEvening({ notify = true } = {}) {
