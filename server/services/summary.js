@@ -355,6 +355,7 @@ function message(s) {
     body: lines.join('\n'),
     priority: 3,
     tags: 'bar_chart',
+    replaces: 'day-summary',
     filename: 'summary.png',
     picture: () => card.renderPng(s),
   };

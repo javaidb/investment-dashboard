@@ -174,12 +174,17 @@ test('sending: the picture with the text when it can, the text alone when it can
     assert.strictEqual(got[0].png, 'PNG');
     assert.strictEqual(got[0].q.title, '🟠 1 to act on · 0 close');
     assert.strictEqual(got[0].q.filename, 'board.png');
+    assert.strictEqual(got[0].q['sequence-id'], 'board-digest');
     assert.strictEqual(got[0].q.click, 'http://dashpi.local/allocation');
     assert.match(got[0].q.message, /TRIM T/);
     assert.strictEqual(got[0].auth, 'Bearer tk_x');
     failPut = true;
     await alerts.send(m);
     assert.strictEqual(got[1].how, 'post');
+    assert.strictEqual(got[1].q['sequence-id'], 'board-digest', 'the text alone replaces the old alert too');
+    const [i] = alerts.intradayMessages({ asOf: new Date().toISOString(), rows: [row({ symbol: 'BRK.B', direction: 'add', shares: 1, amountCAD: 400 })] }, new Set());
+    await alerts.send(i);
+    assert.strictEqual(got[2].q['sequence-id'], 'board-intraday-BRK-B-add', 'only characters ntfy accepts');
     assert.match(got[1].q.message, /TRIM T/);
   } finally {
     s.close();

@@ -336,6 +336,7 @@ test('the picture goes to ntfy with the text, and the text alone if it is refuse
     assert.ok(got[0].png);
     assert.ok(got[0].size < 2 * 1024 * 1024, 'within the free ntfy.sh attachment limit');
     assert.strictEqual(got[0].q.filename, 'summary.png');
+    assert.strictEqual(got[0].q['sequence-id'], 'day-summary');
     refuse = true;
     await S.run({ io: standIn() });
     assert.strictEqual(got[1].png, undefined);
