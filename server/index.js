@@ -483,7 +483,7 @@ app.listen(PORT, async () => {
   // historical/ and the portfolio's dailyRecords were otherwise rebuilt only at
   // startup or when a page asked, so a server left running stopped adding days
   // (and the 9:30 holdings card kept showing an old close). Phase 1 only: the
-  // screener / watchlist long tail is not needed day to day.
+  // screener long tail is not needed day to day (symbols added to the watchlist are included).
   cron.schedule('30 16 * * 1-5', () => {
     console.log('⏰ After-close history rebuild triggered by scheduler');
     runStartupPreload({ includeLongTail: false });
