@@ -112,6 +112,7 @@ function eveningMessage(snap, prevAskKeys, { earningsDays = 5 } = {}) {
   const still = now.length - entered.length;
   if (still > 0) body.push(`${still} more still asking from before.`);
   return {
+    replaces: 'board-evening',
     title: `${lead(entered)} Board: ${entered.length} new${cleared.length ? ` · ${cleared.length} cleared` : ''}`.trim(),
     body: body.join('\n\n'),
     priority: entered.length ? priorityOf(entered) : 2,
@@ -129,6 +130,7 @@ function eveningMessage(snap, prevAskKeys, { earningsDays = 5 } = {}) {
 function intradayMessages(snap, seenKeys, { earningsDays = 5 } = {}) {
   return asks(snap.rows).filter((r) => !seenKeys.has(key(r))).sort(byUrgency).map((r) => ({
     key: key(r),
+    replaces: `board-intraday-${key(r)}`,
     title: `${DOT[r.direction] || ''} ${VERB[r.direction]} now: ${r.symbol}`.trim(),
     body: `${describe(r, { earningsDays })}\nTriggered during the session; not on last night's board.`,
     priority: priorityOf([r]),
@@ -144,12 +146,13 @@ function digestMessage(snap, { earningsDays = 5 } = {}) {
   const card = { kicker: 'MORNING BOARD', when: stamp(snap.asOf), title: `${a.length} to act on · ${n.length} close`, act: a, watch: n, earningsDays,
     note: `Prices as of the board of ${stamp(snap.asOf)}` };
   if (a.length === 0 && n.length === 0) {
-    return { title: 'Board: nothing to do', body: `Nothing asking and nothing close to a trigger (board of ${stamp(snap.asOf)})`, priority: 1, tags: 'sunrise', card };
+    return { replaces: 'board-digest', title: 'Board: nothing to do', body: `Nothing asking and nothing close to a trigger (board of ${stamp(snap.asOf)})`, priority: 1, tags: 'sunrise', card };
   }
   const body = [];
   if (a.length) body.push(`ACT NOW\n${a.map((r) => tradeLine(r, { earningsDays })).join('\n')}`);
   if (n.length) body.push(`WATCH\n${n.map((r) => watchLine(r, { earningsDays })).join('\n')}`);
   return {
+    replaces: 'board-digest',
     title: `${lead(a)} ${a.length} to act on · ${n.length} close`.trim(),
     body: body.join('\n\n'),
     priority: a.length ? Math.min(3, priorityOf(a)) : 2,
@@ -163,11 +166,18 @@ function digestMessage(snap, { earningsDays = 5 } = {}) {
  * Everything goes as URL parameters (UTF-8 safe, unlike headers). With a card
  * the PNG is the request body and ntfy shows it inline; if the picture cannot
  * be made or sent, the same text goes alone.
+ *
+ * `replaces` is a fixed name per kind of alert, sent as ntfy's sequence ID: a
+ * new alert takes the place of the last one with that name on the phone, so old
+ * ones do not pile up. (The iOS app ignores ntfy's delete and clear requests,
+ * so a timed delete would do nothing there.)
  */
 async function send(msg) {
   const { url, token, images, link } = cfg();
   if (!url || !msg) return false;
   const params = { title: msg.title, message: msg.body, priority: String(msg.priority || 3), tags: msg.tags || '' };
+  // ntfy rejects an ID with anything but letters, digits, - and _ (BRK.B, AAPL:add)
+  if (msg.replaces) params['sequence-id'] = msg.replaces.replace(/[^\w-]/g, '-').slice(0, 64);
   if (link) { params.click = link; params.actions = `view, Open board, ${link}`; }
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   if (images && (msg.card || msg.picture)) {

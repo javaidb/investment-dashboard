@@ -173,6 +173,11 @@ ADD low. Tapping an alert opens the board (`BOARD_LINK`, by default this Pi's
 `/allocation` page, which works on your home network). The ntfy iOS app shows
 pictures from version 1.7; set `BOARD_IMAGES=off` for text only.
 
+A new alert replaces the last one of its kind on the phone, so old ones do not
+pile up: one digest, one evening board, one end-of-day summary, and one intraday
+alert per position and direction. An alert stays until the next of its kind
+arrives or you swipe it away.
+
 **Turn alerts on** in `/opt/investment-dashboard/server/.env` (see `env.example`):
 
 ```bash
