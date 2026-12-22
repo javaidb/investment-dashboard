@@ -55,6 +55,16 @@ async function runStartupPreload({ includeLongTail = true } = {}) {
     await pnlRoutes.runStartupCatchUp();
     console.log(`🎯 Dashboard data ready in ${Date.now() - started}ms — portfolio pages are current`);
 
+    if (!includeLongTail) {
+      // Symbols added to the watchlist: the holdings card reads their trend every day, and
+      // without this only a restart would refresh them (the long tail below covers them then)
+      const custom = require('./watchlist-cache').getWatchlist().custom;
+      if (custom.length) {
+        const r = await historicalDataPreloader.prePopulateHistoricalCache({ only: custom, label: 'added to watchlist' });
+        console.log(r.success ? `✅ Watchlist prices: ${r.symbolsProcessed} symbol(s) in ${r.duration}ms` : `⚠️ Watchlist prices failed: ${r.message}`);
+      }
+    }
+
     if (includeLongTail) {
       // Phase 2 — the rest, in the background. Excluded rather than re-discovered
       // so anything phase 1 could not fetch is not silently retried here.

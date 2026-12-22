@@ -4,6 +4,7 @@ const path = require('path');
 const portfolioValueCache = require('../portfolio-value-cache');
 const holdingsCache = require('../cache');
 const { computeTechnicals } = require('../services/holdings-technicals');
+const { watchlistTrends } = require('../services/watchlist-trends');
 
 const BOARD_FILE = path.join(__dirname, '../data/cache', 'board-latest.json');
 const PORTFOLIO_FILE = path.join(__dirname, '../data/cache', 'portfolios.json');
@@ -25,7 +26,12 @@ const PORTFOLIO_FILE = path.join(__dirname, '../data/cache', 'portfolios.json');
  *       m3, ytd }, aboveEma50Pct, aboveEma200Pct, above50wSmaPct, above200wSmaPct, rsi14,
  *       fromHigh52wPct, vsBenchmark3mPct, shift, suggestion }],
  *     board: { asOf, stale },
- *     missing: [symbols with under 30 days of prices] }
+ *     missing: [symbols with under 30 days of prices],
+ *     watchlist: { checked, uptrends: [{ symbol, type, list: added|sold, reason, closeDate, since,
+ *       sessions, movePct, agree, of, moves: { m1, m3 }, aboveEma50Pct, aboveEma200Pct, rsi14,
+ *       fromHigh52wPct, vsBenchmark3mPct }], early: [symbols], stale: [symbols] } }
+ * watchlist: names not held in a confirmed uptrend (services/watchlist-trends.js); null if it
+ *   could not be worked out, which never holds up the holdings.
  * shift: is the move a real change or a blip (services/trend-shift.js has the rules):
  *   { verdict: real|unconfirmed|blip|none, direction: up|down|null, agree, of, since, sessions,
  *     movePct, against: sector fund, checks: { size, held, trend, specific } }, each check with
@@ -65,6 +71,9 @@ function readBoardFile() {
   try { return JSON.parse(fs.readFileSync(BOARD_FILE, 'utf8')); } catch (error) { return null; }
 }
 
+// Loaded on first use, so a test with its own watchlist never opens the real one
+const readWatchlist = () => require('../watchlist-cache').getWatchlist();
+
 function boardSeries() {
   // Loaded on first use: the board's code lives in the P&L routes
   const pnl = require('./pnl');
@@ -75,7 +84,8 @@ function boardSeries() {
   };
 }
 
-function makeRouter(cache = portfolioValueCache, { trades = readTrades, series = boardSeries, board = readBoardFile } = {}) {
+function makeRouter(cache = portfolioValueCache, { trades = readTrades, series = boardSeries, board = readBoardFile,
+  watchlist = readWatchlist } = {}) {
   const router = express.Router();
 
   router.get('/technicals', async (req, res) => {
@@ -86,7 +96,11 @@ function makeRouter(cache = portfolioValueCache, { trades = readTrades, series =
       if (!latest) {
         return res.status(404).json({ schema: 1, portfolio, error: 'no portfolio history yet' });
       }
-      const result = await computeTechnicals({ holdings: latest.holdings, trades: trades(), board: board(), ...series() });
+      const inputs = { trades: trades(), ...series() };
+      const result = await computeTechnicals({ holdings: latest.holdings, board: board(), ...inputs });
+      result.watchlist = await (async () => watchlistTrends({
+        watchlist: watchlist(), held: latest.holdings.map(h => h.symbol), ...inputs,
+      }))().catch((error) => { console.warn('Watchlist trends skipped:', error.message); return null; });
       res.json({ schema: 1, portfolio, asOf: latest.asOf, updatedAt: entry.lastModified || null, ...result });
     } catch (error) {
       console.error('Holdings technicals error:', error);
