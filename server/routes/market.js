@@ -58,10 +58,10 @@ function periodReturn(priceData, months) {
   return ((latest.close - base.close) / base.close) * 100;
 }
 
-// GET /api/market/regime
+// GET /api/market/regime   (?fresh=1 skips the hour-long cache, for the end-of-day summary)
 router.get('/regime', async (req, res) => {
   try {
-    if (regimeCache && regimeCacheVersion === REGIME_VERSION && Date.now() - regimeCacheTime < REGIME_TTL) {
+    if (req.query.fresh !== '1' && regimeCache && regimeCacheVersion === REGIME_VERSION && Date.now() - regimeCacheTime < REGIME_TTL) {
       return res.json({ success: true, ...regimeCache, cached: true });
     }
 

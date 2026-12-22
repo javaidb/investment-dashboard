@@ -27,6 +27,36 @@ function isWeekend(date) {
   return day === 0 || day === 6;
 }
 
+/**
+ * A weekday the US market is closed all day (NYSE rules). Used where silence is
+ * right on a holiday, such as the end-of-day summary; the price checks below do
+ * without it, as explained at the top.
+ */
+function isUsMarketHoliday(date) {
+  const y = date.getFullYear(), m = date.getMonth(), d = date.getDate(), dow = date.getDay();
+  // A fixed date: on a Saturday it is taken the Friday before, on a Sunday the Monday after
+  const fixed = (month, day) => {
+    const h = new Date(y, month, day);
+    if (h.getDay() === 6) h.setDate(day - 1);
+    if (h.getDay() === 0) h.setDate(day + 1);
+    return h.getMonth() === m && h.getDate() === d;
+  };
+  const nth = (month, weekday, n) => m === month && dow === weekday && Math.ceil(d / 7) === n;
+  // Good Friday: two days before Easter Sunday (the anonymous Gregorian rule)
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100;
+  const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+  const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - (c % 4)) % 7;
+  const e = h + l - 7 * Math.floor((a + 11 * h + 22 * l) / 451) + 114;
+  const goodFriday = new Date(y, Math.floor(e / 31) - 1, (e % 31) + 1 - 2);
+  return (new Date(y, 0, 1).getDay() !== 6 && fixed(0, 1))      // New Year's Day; not moved to December 31
+    || nth(0, 1, 3) || nth(1, 1, 3)                             // Martin Luther King Jr. Day, Presidents' Day
+    || (goodFriday.getMonth() === m && goodFriday.getDate() === d)
+    || (m === 4 && dow === 1 && d > 24)                         // Memorial Day
+    || fixed(5, 19) || fixed(6, 4)                              // Juneteenth, Independence Day
+    || nth(8, 1, 1) || nth(10, 4, 4)                            // Labor Day, Thanksgiving
+    || fixed(11, 25);
+}
+
 /** Regular session only — pre/post-market prints are not what we cache. */
 function isMarketOpen(now = new Date()) {
   if (isWeekend(now)) return false;
@@ -117,6 +147,7 @@ function shouldRefreshPrice(fetchedAt, assetType = 's', now = new Date(), maxAge
 module.exports = {
   isMarketOpen,
   isWeekend,
+  isUsMarketHoliday,
   lastSessionClose,
   isPriceCurrent,
   shouldRefreshPrice,

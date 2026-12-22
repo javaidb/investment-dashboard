@@ -236,8 +236,12 @@ class HistoricalDataPreloader {
           throw new Error('Invalid data structure from Yahoo Finance');
         }
 
+        // A coin's daily bar starts at midnight UTC and belongs to that UTC day. Moved to
+        // Eastern time it was filed under the day before, so today's price sat on yesterday
+        // and the day's move always read 0%.
+        const isCoin = metadata?.instrumentType === 'CRYPTOCURRENCY' || yahooSymbol !== symbol;
         const historicalData = timestamps.map((timestamp, index) => ({
-          date: this.convertToEDT(timestamp),
+          date: isCoin ? new Date(timestamp * 1000).toISOString() : this.convertToEDT(timestamp),
           open: quotes.open[index] || 0,
           high: quotes.high[index] || 0,
           low: quotes.low[index] || 0,
